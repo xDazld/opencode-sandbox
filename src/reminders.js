@@ -28,15 +28,12 @@ export function buildFailureReminder() {
   return FAILURE_REMINDER
 }
 
-export function buildSystemReminder({ policy } = {}) {
-  const enforced = policy?.enforce
-    ? "Device policy: sandboxing is enforced and project settings cannot disable it."
-    : "Device policy: sandboxing is not locked; project or global settings can change it."
+export function buildSystemReminder() {
   return [
     SANDBOX_SYSTEM_MARKER,
     "<sandbox is active>",
     "This session's shell commands and local MCP servers run inside the opencode-sandbox OS sandbox powered by Microsoft eXecution Containers (MXC).",
-    enforced,
+    "Project and workspace settings can only make the sandbox more restrictive; they cannot disable or loosen device settings.",
     "Filesystem access is limited to the working directory, temporary storage, developer-tool/cache locations and explicitly granted paths; denied paths, network host rules and device policy restrictions may block operations.",
     "If a command fails with a permission, read-only filesystem, network, TLS, or connection error, do not attempt workarounds (alternative paths, retries, fallback tools). Use the sandbox_policy tool to inspect the effective policy, and ask the user to update the sandbox policy if broader access is needed.",
     "</sandbox>",

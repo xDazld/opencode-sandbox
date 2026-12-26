@@ -58,7 +58,7 @@ function withIgnoredNotes(policy, ignored) {
     ...policy,
     notes: [
       ...(policy.notes ?? []),
-      ...ignored.map((field) => `project setting ignored (would loosen enforced sandbox): ${field}`),
+      ...ignored.map((field) => `project setting ignored (would loosen sandbox): ${field}`),
     ],
   }
 }

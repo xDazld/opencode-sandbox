@@ -9,15 +9,15 @@ import {
   shouldAppendFailureReminder,
 } from "../src/reminders.js"
 
-test("buildSystemReminder describes the active sandbox and enforcement state", () => {
-  const locked = buildSystemReminder({ policy: { enforce: true } })
-  assert.match(locked, new RegExp(SANDBOX_SYSTEM_MARKER))
-  assert.match(locked, /<sandbox is active>/)
-  assert.match(locked, /project settings cannot disable it/)
-  assert.match(locked, /sandbox_policy/)
-
-  const unlocked = buildSystemReminder({ policy: { enforce: false } })
-  assert.match(unlocked, /project or global settings can change it/)
+test("buildSystemReminder describes the active sandbox and restrictive project config", () => {
+  const reminder = buildSystemReminder()
+  assert.match(reminder, new RegExp(SANDBOX_SYSTEM_MARKER))
+  assert.match(reminder, /<sandbox is active>/)
+  assert.match(
+    reminder,
+    /Project and workspace settings can only make the sandbox more restrictive; they cannot disable or loosen device settings\./,
+  )
+  assert.match(reminder, /sandbox_policy/)
 })
 
 test("shouldAppendFailureReminder detects shell failures, error statuses and skips successful commands", () => {

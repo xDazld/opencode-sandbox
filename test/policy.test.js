@@ -37,6 +37,12 @@ function setupWorkspace(t) {
   return { root, home, repo, cwd, bin, jdk, outside }
 }
 
+function writeDeviceSandbox(ws, sandboxConfig) {
+  const dir = path.join(ws.home, ".config", "opencode")
+  fs.mkdirSync(dir, { recursive: true })
+  fs.writeFileSync(path.join(dir, "sandbox.json"), JSON.stringify({ sandbox: sandboxConfig }))
+}
+
 const linux = process.platform === "linux"
 
 test("findGitRepo finds .git directories and gitdir files", (t) => {
@@ -59,26 +65,21 @@ test("resolveEffectivePolicy mirrors Copilot's default filesystem grants", { ski
     TMPDIR: path.join(ws.root, "tmp"),
   }
   fs.mkdirSync(env.TMPDIR, { recursive: true })
-  const { sandbox } = loadSandboxConfig({
-    options: {
-      sandbox: {
-        enabled: true,
-        userPolicy: {
-          filesystem: {
-            readwritePaths: [path.join(ws.root, "extra-rw"), path.join(ws.root, "missing-rw")],
-            readonlyPaths: [path.join(ws.root, "extra-ro")],
-            deniedPaths: ["**/.env", path.join(ws.root, "missing-denied")],
-            platforms: {
-              linux: { readonlyPaths: [path.join(ws.root, "linux-only")] },
-              macos: { readonlyPaths: [path.join(ws.root, "macos-only")] },
-            },
-          },
+  writeDeviceSandbox(ws, {
+    enabled: true,
+    userPolicy: {
+      filesystem: {
+        readwritePaths: [path.join(ws.root, "extra-rw"), path.join(ws.root, "missing-rw")],
+        readonlyPaths: [path.join(ws.root, "extra-ro")],
+        deniedPaths: ["**/.env", path.join(ws.root, "missing-denied")],
+        platforms: {
+          linux: { readonlyPaths: [path.join(ws.root, "linux-only")] },
+          macos: { readonlyPaths: [path.join(ws.root, "macos-only")] },
         },
       },
     },
-    directory: ws.cwd,
-    env,
   })
+  const { sandbox } = loadSandboxConfig({ directory: ws.cwd, env })
   fs.mkdirSync(path.join(ws.root, "extra-rw"), { recursive: true })
   fs.mkdirSync(path.join(ws.root, "extra-ro"), { recursive: true })
   fs.mkdirSync(path.join(ws.root, "linux-only"), { recursive: true })
@@ -130,10 +131,8 @@ test("resolveEffectivePolicy mirrors Copilot's default filesystem grants", { ski
   assert.match(report, /Read\/write:/)
   assert.match(report, /Network:/)
   assert.match(report, /allowOutbound: true/)
-  assert.match(report, /Enforced by device policy: no/)
-
-  const enforcedPolicy = { ...policy, enforce: true }
-  assert.match(formatPolicyReport(enforcedPolicy), /Enforced by device policy: yes \(project settings cannot disable sandboxing\)/)
+  assert.match(report, /Project-level config: restrictive only \(cannot disable or loosen device settings\)/)
+  assert.equal("enforce" in policy, false)
 })
 
 test("repository root is read/write when it is the working directory", { skip: !linux }, (t) => {
@@ -204,25 +203,20 @@ test("denied paths with unset environment variables fail closed", { skip: !linux
 test("user policy network proxy and host rules are resolved", { skip: !linux }, (t) => {
   const ws = setupWorkspace(t)
   const env = { ...process.env, HOME: ws.home, PROXY_PASSWORD: "s3cret" }
-  const { sandbox } = loadSandboxConfig({
-    options: {
-      sandbox: {
-        enabled: true,
-        userPolicy: {
-          network: {
-            allowOutbound: false,
-            allowLocalNetwork: true,
-            allowedHosts: ["Example.COM", "*.github.com", "10.0.0.0/8", "127.0.0.1"],
-            blockedHosts: ["evil.example.com", "*"],
-            proxy: { url: "http://proxy.internal:8080", username: "u", password: "${PROXY_PASSWORD}" },
-            extraCaCertificates: ["/etc/ssl/cert.pem"],
-          },
-        },
+  writeDeviceSandbox(ws, {
+    enabled: true,
+    userPolicy: {
+      network: {
+        allowOutbound: false,
+        allowLocalNetwork: true,
+        allowedHosts: ["Example.COM", "*.github.com", "10.0.0.0/8", "127.0.0.1"],
+        blockedHosts: ["evil.example.com", "*"],
+        proxy: { url: "http://proxy.internal:8080", username: "u", password: "${PROXY_PASSWORD}" },
+        extraCaCertificates: ["/etc/ssl/cert.pem"],
       },
     },
-    directory: ws.cwd,
-    env,
   })
+  const { sandbox } = loadSandboxConfig({ directory: ws.cwd, env })
   const policy = resolveEffectivePolicy({ sandbox, cwd: ws.cwd, env, platform: "linux", prepare: false })
   assert.equal(policy.network.allowOutbound, false)
   assert.deepEqual(policy.network.allowedHosts, ["example.com", "*.github.com", "10.0.0.0/8", "127.0.0.1"])
@@ -252,16 +246,11 @@ test("validateHostRule accepts hostnames, wildcards, IPs and CIDRs and rejects m
 test("proxy password keychain references are rejected with a clear error", { skip: !linux }, (t) => {
   const ws = setupWorkspace(t)
   const env = { ...process.env, HOME: ws.home }
-  const { sandbox } = loadSandboxConfig({
-    options: {
-      sandbox: {
-        enabled: true,
-        userPolicy: { network: { proxy: { url: "http://proxy:8080", password: "${secret:proxy-password}" } } },
-      },
-    },
-    directory: ws.cwd,
-    env,
+  writeDeviceSandbox(ws, {
+    enabled: true,
+    userPolicy: { network: { proxy: { url: "http://proxy:8080", password: "${secret:proxy-password}" } } },
   })
+  const { sandbox } = loadSandboxConfig({ directory: ws.cwd, env })
   assert.throws(
     () => resolveEffectivePolicy({ sandbox, cwd: ws.cwd, env, platform: "linux", prepare: false }),
     /OS keychain references/,
@@ -271,11 +260,11 @@ test("proxy password keychain references are rejected with a clear error", { ski
 test("proxy URL with embedded credentials is rejected", { skip: !linux }, (t) => {
   const ws = setupWorkspace(t)
   const env = { ...process.env, HOME: ws.home }
-  const { sandbox } = loadSandboxConfig({
-    options: { sandbox: { enabled: true, userPolicy: { network: { proxy: { url: "http://u:p@proxy:8080" } } } } },
-    directory: ws.cwd,
-    env,
+  writeDeviceSandbox(ws, {
+    enabled: true,
+    userPolicy: { network: { proxy: { url: "http://u:p@proxy:8080" } } },
   })
+  const { sandbox } = loadSandboxConfig({ directory: ws.cwd, env })
   assert.throws(
     () => resolveEffectivePolicy({ sandbox, cwd: ws.cwd, env, platform: "linux", prepare: false }),
     /put proxy credentials in proxy\.username\/proxy\.password/,

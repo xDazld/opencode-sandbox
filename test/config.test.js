@@ -22,7 +22,7 @@ function tempDir(t) {
 test("default sandbox config matches Copilot defaults, with sandboxing enabled by default", () => {
   const config = createDefaultSandboxConfig()
   assert.equal(config.enabled, true)
-  assert.equal(config.enforce, false)
+  assert.equal("enforce" in config, false)
   assert.equal(config.addCurrentWorkingDirectory, true)
   assert.equal(config.allowDevToolAccess, true)
   assert.equal(config.allowTempStorage, true)
@@ -105,7 +105,7 @@ test("resolveUserPath expands ~ and resolves relative paths", () => {
   assert.equal(resolveUserPath("/abs/path", { cwd: "/work/app", env }), "/abs/path")
 })
 
-test("global enforce lock cannot be turned off by project files, plugin options or env toggles", (t) => {
+test("project files, plugin options and project enforce cannot turn off the sandbox", (t) => {
   const root = tempDir(t)
   const home = path.join(root, "home")
   const project = path.join(root, "project")
@@ -114,7 +114,7 @@ test("global enforce lock cannot be turned off by project files, plugin options 
 
   fs.writeFileSync(
     path.join(home, ".config", "opencode", "sandbox.json"),
-    JSON.stringify({ sandbox: { enabled: true, enforce: true, allowBypass: false } }),
+    JSON.stringify({ sandbox: { enabled: true, allowBypass: false } }),
   )
   fs.writeFileSync(
     path.join(project, ".opencode", "sandbox.json"),
@@ -124,29 +124,16 @@ test("global enforce lock cannot be turned off by project files, plugin options 
   const result = loadSandboxConfig({
     options: { sandbox: { enabled: false, allowBypass: true, enforce: false } },
     directory: project,
-    env: {
-      ...process.env,
-      HOME: home,
-      OPENCODE_SANDBOX_ENABLED: "false",
-      OPENCODE_SANDBOX_DISABLE: "1",
-    },
-  })
-  assert.equal(result.enforced, true)
-  assert.equal(result.sandbox.enforce, true)
-  assert.equal(result.sandbox.enabled, true)
-  assert.equal(result.sandbox.allowBypass, false)
-
-  // Device-level allowBypass is preserved, but project cannot widen it.
-  const deviceBypass = loadSandboxConfig({
-    options: { sandbox: { allowBypass: false } },
-    directory: project,
     env: { ...process.env, HOME: home },
   })
-  assert.equal(deviceBypass.sandbox.enabled, true)
-  assert.equal(deviceBypass.sandbox.allowBypass, false)
+  assert.equal(result.sandbox.enabled, true)
+  assert.equal(result.sandbox.allowBypass, false)
+  assert.equal("enforce" in result.sandbox, false)
+  assert.ok(result.ignored.includes("enabled"))
+  assert.ok(result.ignored.includes("allowBypass"))
 })
 
-test("under enforcement, project allowBypass can only restrict; project-only enforce is ignored", (t) => {
+test("project allowBypass can only restrict; omitting it keeps the device value", (t) => {
   const root = tempDir(t)
   const home = path.join(root, "home")
   const project = path.join(root, "project")
@@ -154,7 +141,7 @@ test("under enforcement, project allowBypass can only restrict; project-only enf
   fs.mkdirSync(path.join(project, ".opencode"), { recursive: true })
   fs.writeFileSync(
     path.join(home, ".config", "opencode", "sandbox.json"),
-    JSON.stringify({ sandbox: { enabled: true, enforce: true, allowBypass: true } }),
+    JSON.stringify({ sandbox: { enabled: true, allowBypass: true } }),
   )
   fs.writeFileSync(
     path.join(project, ".opencode", "sandbox.json"),
@@ -167,7 +154,6 @@ test("under enforcement, project allowBypass can only restrict; project-only enf
   assert.equal(narrowed.sandbox.enabled, true)
   assert.equal(narrowed.sandbox.allowBypass, false)
 
-  // Omitting allowBypass in the project keeps the device value.
   fs.writeFileSync(
     path.join(project, ".opencode", "sandbox.json"),
     JSON.stringify({ sandbox: { enabled: false } }),
@@ -178,23 +164,17 @@ test("under enforcement, project allowBypass can only restrict; project-only enf
   })
   assert.equal(deviceBypass.sandbox.enabled, true)
   assert.equal(deviceBypass.sandbox.allowBypass, true)
-
-  // A project-level enforce flag does not create a device lock.
-  fs.rmSync(path.join(home, ".config", "opencode", "sandbox.json"))
-  fs.writeFileSync(
-    path.join(project, ".opencode", "sandbox.json"),
-    JSON.stringify({ sandbox: { enabled: false, enforce: true } }),
-  )
-  const projectOnly = loadSandboxConfig({
-    directory: project,
-    env: { ...process.env, HOME: home },
-  })
-  assert.equal(projectOnly.enforced, false)
-  assert.equal(projectOnly.sandbox.enforce, false)
-  assert.equal(projectOnly.sandbox.enabled, false)
 })
 
-test("OPENCODE_SANDBOX_ENFORCE can lock or unlock the device policy", (t) => {
+test("there is no enforce setting; old enforce keys are ignored", () => {
+  const config = normalizeSandboxConfig({ enabled: true, enforce: true })
+  assert.equal("enforce" in config, false)
+  const off = normalizeSandboxConfig({ enforce: false })
+  assert.equal(off.enabled, true)
+  assert.equal("enforce" in off, false)
+})
+
+test("device-level environment toggles configure the baseline; project config still cannot loosen", (t) => {
   const root = tempDir(t)
   const home = path.join(root, "home")
   const project = path.join(root, "project")
@@ -202,30 +182,35 @@ test("OPENCODE_SANDBOX_ENFORCE can lock or unlock the device policy", (t) => {
   fs.mkdirSync(path.join(project, ".opencode"), { recursive: true })
   fs.writeFileSync(
     path.join(project, ".opencode", "sandbox.json"),
-    JSON.stringify({ sandbox: { enabled: false } }),
+    JSON.stringify({
+      sandbox: {
+        enabled: false,
+        userPolicy: { filesystem: { readwritePaths: ["/project/only"] } },
+      },
+    }),
   )
 
-  const locked = loadSandboxConfig({
+  const deviceDisabled = loadSandboxConfig({
     directory: project,
-    env: { ...process.env, HOME: home, OPENCODE_SANDBOX_ENFORCE: "1" },
+    env: { ...process.env, HOME: home, OPENCODE_SANDBOX_ENABLED: "false" },
   })
-  assert.equal(locked.enforced, true)
-  assert.equal(locked.sandbox.enabled, true)
-  assert.equal(locked.sandbox.allowBypass, false)
+  assert.equal(deviceDisabled.sandbox.enabled, false)
+  assert.deepEqual(deviceDisabled.sandbox.userPolicy.filesystem.readwritePaths, [])
+  assert.ok(deviceDisabled.ignored.includes("userPolicy.filesystem.readwritePaths"))
 
+  // A project may turn the sandbox on, which is more restrictive.
   fs.writeFileSync(
-    path.join(home, ".config", "opencode", "sandbox.json"),
-    JSON.stringify({ sandbox: { enabled: true, enforce: true } }),
+    path.join(project, ".opencode", "sandbox.json"),
+    JSON.stringify({ sandbox: { enabled: true } }),
   )
-  const unlocked = loadSandboxConfig({
+  const projectEnabled = loadSandboxConfig({
     directory: project,
-    env: { ...process.env, HOME: home, OPENCODE_SANDBOX_ENFORCE: "0" },
+    env: { ...process.env, HOME: home, OPENCODE_SANDBOX_ENABLED: "false" },
   })
-  assert.equal(unlocked.enforced, false)
-  assert.equal(unlocked.sandbox.enabled, false)
+  assert.equal(projectEnabled.sandbox.enabled, true)
 })
 
-test("under device enforcement, project config can only make the sandbox more restrictive", (t) => {
+test("project config can only make the sandbox more restrictive", (t) => {
   const root = tempDir(t)
   const home = path.join(root, "home")
   const project = path.join(root, "project")
@@ -237,7 +222,6 @@ test("under device enforcement, project config can only make the sandbox more re
     JSON.stringify({
       sandbox: {
         enabled: true,
-        enforce: true,
         allowBypass: false,
         addCurrentWorkingDirectory: true,
         allowDevToolAccess: true,
@@ -282,7 +266,6 @@ test("under device enforcement, project config can only make the sandbox more re
     JSON.stringify({
       sandbox: {
         enabled: false,
-        enforce: false,
         allowBypass: true,
         addCurrentWorkingDirectory: false,
         allowDevToolAccess: false,
@@ -329,9 +312,7 @@ test("under device enforcement, project config can only make the sandbox more re
     env: { ...process.env, HOME: home },
   })
   const sandbox = result.sandbox
-  assert.equal(result.enforced, true)
   assert.equal(sandbox.enabled, true)
-  assert.equal(sandbox.enforce, true)
   assert.equal(sandbox.allowBypass, false)
 
   // Project may tighten permissive booleans, but cannot loosen them.
@@ -390,7 +371,7 @@ test("under device enforcement, project config can only make the sandbox more re
 
 test("composeRestrictiveConfig lets a project narrow an empty allowlist and add denials", () => {
   const { sandbox, ignored } = composeRestrictiveConfig(
-    { enforce: true, userPolicy: { network: { allowedHosts: [] } } },
+    { userPolicy: { network: { allowedHosts: [] } } },
     {
       userPolicy: {
         network: { allowedHosts: ["example.com"] },
@@ -399,7 +380,6 @@ test("composeRestrictiveConfig lets a project narrow an empty allowlist and add 
     },
   )
   assert.equal(sandbox.enabled, true)
-  assert.equal(sandbox.enforce, true)
   assert.deepEqual(sandbox.userPolicy.network.allowedHosts, ["example.com"])
   assert.deepEqual(sandbox.userPolicy.filesystem.deniedPaths, ["/secret"])
   assert.deepEqual(sandbox.userPolicy.filesystem.readwritePaths, [])
@@ -428,11 +408,12 @@ test("loadSandboxConfig merges global, project, plugin options and env toggles",
   })
   assert.equal(result.sandbox.enabled, true)
   assert.equal(result.sandbox.allowTempStorage, false)
-  assert.deepEqual(result.sandbox.userPolicy.filesystem.readonlyPaths, ["/project"])
+  // The project's read-only grant is ignored; the device grant is kept.
+  assert.deepEqual(result.sandbox.userPolicy.filesystem.readonlyPaths, ["/global"])
+  assert.ok(result.ignored.includes("userPolicy.filesystem.readonlyPaths"))
   assert.equal(result.sources.length, 3)
 
   const disabled = loadSandboxConfig({
-    options: { sandbox: { enabled: true } },
     directory: project,
     env: { ...process.env, HOME: home, OPENCODE_SANDBOX_ENABLED: "false" },
   })

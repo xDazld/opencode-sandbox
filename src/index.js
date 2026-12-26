@@ -71,7 +71,7 @@ export default Plugin.define({
       if (Array.isArray(ignored) && ignored.length > 0) {
         policy.notes = [
           ...policy.notes,
-          ...ignored.map((field) => `project setting ignored (would loosen enforced sandbox): ${field}`),
+          ...ignored.map((field) => `project setting ignored (would loosen sandbox): ${field}`),
         ]
       }
       return { sandbox, sources, policy }
@@ -270,7 +270,7 @@ export default Plugin.define({
             if (Array.isArray(ignored) && ignored.length > 0) {
               policy.notes = [
                 ...policy.notes,
-                ...ignored.map((field) => `project setting ignored (would loosen enforced sandbox): ${field}`),
+                ...ignored.map((field) => `project setting ignored (would loosen sandbox): ${field}`),
               ]
             }
             const report = formatPolicyReport(policy)

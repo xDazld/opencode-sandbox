@@ -8,7 +8,7 @@ GitHub Copilot-style **local sandboxing for OpenCode**, built on the same open-s
   - macOS: Seatbelt (`/usr/bin/sandbox-exec`).
   - Windows: ProcessContainer / BaseContainer.
 
-This plugin ports Copilot CLI's sandbox policy model and configuration shape to OpenCode's plugin hooks. It reads the same `sandbox` object shape Copilot stores in `settings.json` (wrapped in `{"sandbox": ...}` or bare). Unlike Copilot CLI, sandboxing is **enabled by default**; disable it with `"sandbox": { "enabled": false }` or `OPENCODE_SANDBOX_ENABLED=0`. A device-level `"enforce": true` lock (see [Enforcing the sandbox](#enforcing-the-sandbox)) prevents project-level settings from turning it off.
+This plugin ports Copilot CLI's sandbox policy model and configuration shape to OpenCode's plugin hooks. It reads the same `sandbox` object shape Copilot stores in `settings.json` (wrapped in `{"sandbox": ...}` or bare). Unlike Copilot CLI, sandboxing is **enabled by default**, and project-level configuration can only make the sandbox more restrictive, never disable or loosen it (see [Project-level configuration is restrictive-only](#project-level-configuration-is-restrictive-only)).
 
 ---
 
@@ -60,37 +60,25 @@ If sandboxing is enabled on an unsupported host, commands fail closed with a cle
 
 ## Configuration
 
-Files are loaded in this order, later sources override earlier ones (objects deep-merge, arrays are replaced):
-
+Device/global (trusted) configuration:
 1. `~/.config/opencode/sandbox.json` (or `$XDG_CONFIG_HOME/opencode/sandbox.json`)
-2. `<project>/.opencode/sandbox.json`
-3. `<project>/sandbox.json`
-4. the file named by `OPENCODE_SANDBOX_CONFIG`
-5. plugin options (`options.sandbox` or the options object itself)
-6. environment overrides:
+2. the file named by `OPENCODE_SANDBOX_CONFIG`
+3. environment overrides:
    - `OPENCODE_SANDBOX_ENABLED=1|0|true|false` (also `OPENCODE_SANDBOX`)
-   - `OPENCODE_SANDBOX_DISABLE=1`, `OPENCODE_SANDBOX_ENFORCE=1|0`, `OPENCODE_SANDBOX_DEBUG=1`
+   - `OPENCODE_SANDBOX_DISABLE=1`, `OPENCODE_SANDBOX_DEBUG=1`
    - `OPENCODE_SANDBOX_NODE` to choose the Node executable used for MCP wrapping
+
+Project-level (untrusted) configuration:
+1. `<project>/.opencode/sandbox.json`
+2. `<project>/sandbox.json`
+3. plugin options (`options.sandbox` or the options object itself)
 
 A config file can contain the Copilot-style wrapper `{ "sandbox": { ... } }` or the bare sandbox object. See [`.opencode/sandbox.example.json`](.opencode/sandbox.example.json).
 
-### Enforcing the sandbox
+### Project-level configuration is restrictive-only
 
-To make it impossible for project-level settings to turn the sandbox off, add `"enforce": true` to the **global** config at `~/.config/opencode/sandbox.json`:
-
-```json
-{
-  "sandbox": {
-    "enabled": true,
-    "enforce": true
-  }
-}
-```
-
-Or set `OPENCODE_SANDBOX_ENFORCE=1`. You can also put the same `enforce` key in the file named by `OPENCODE_SANDBOX_CONFIG`.
-
-When device-level enforcement is active, project-level config is composed **restrictively** on top of the device-level config (the global file + `$OPENCODE_SANDBOX_CONFIG` + `OPENCODE_SANDBOX_ENFORCE`):
-- `enabled` is forced to `true`; `enforce` stays `true`.
+There is no `enforce` setting or switch for this behavior—the plugin always composes project-level config **restrictively** on top of the trusted device/global config:
+- `enabled` can only be turned on by a project, never off. The device-level `enabled` value (default `true`) and `OPENCODE_SANDBOX_ENABLED` / `OPENCODE_SANDBOX_DISABLE` configure the baseline.
 - Booleans where `false` is safer are AND-ed: `allowBypass`, `addCurrentWorkingDirectory`, `allowDevToolAccess`, `allowTempStorage`, `computerUseBypass`, `auth.git`, `auth.gh`, `userPolicy.network.allowOutbound`, `userPolicy.network.allowLocalNetwork`, `userPolicy.seatbelt.keychainAccess`. A project can turn them off, never on when the device has them off.
 - Booleans where `true` is safer are OR-ed: `sandboxMcpServers`, `sandboxLspServers`, `sandboxExtensions`. A project can require sandboxing, never opt out.
 - `userPolicy.filesystem.deniedPaths` (including per-platform branches) are unioned.
@@ -100,11 +88,9 @@ When device-level enforcement is active, project-level config is composed **rest
 - Project-level `userPolicy.filesystem.readwritePaths`, `readonlyPaths`, `enumeratePaths` (and platform branches) are dropped.
 - Project-level `userPolicy.network.extraCaCertificates`, `userPolicy.network.proxy`, `env`, `credentials.envVars`, and `containment` changes are ignored.
 - `userPolicy.capabilities`, `seatbelt.extraMachLookups`, and `seatbelt.extraMachRegisters` can only be narrowed by intersection.
-- Attempts to loosen the enforced config are listed in the policy report’s **Notes** as `project setting ignored (would loosen enforced sandbox): <field>`.
-- `enforce: true` in a project-level file or project plugin options is ignored; only the global file, `$OPENCODE_SANDBOX_CONFIG`, or the environment can lock or unlock the sandbox.
-- `sandbox_policy` and the CLI report `Enforced by device policy: yes (project settings cannot disable sandboxing)`.
-
-To unlock, remove `"enforce": true` from the global config, or run with `OPENCODE_SANDBOX_ENFORCE=0`.
+- Attempts to loosen the device config are listed in the policy report’s **Notes** as `project setting ignored (would loosen sandbox): <field>`.
+- `sandbox_policy` and the CLI report `Project-level config: restrictive only (cannot disable or loosen device settings)`.
+- Any legacy `enforce` key in a config file is ignored and removed from the normalized config.
 
 ### Defaults
 
@@ -112,8 +98,7 @@ Defaults mirror Copilot CLI:
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `enabled` | `true` | Sandboxing is on by default. Set to `false` (or `OPENCODE_SANDBOX_ENABLED=0`) to disable unless locked by `enforce`. |
-| `enforce` | `false` | Device-level lock: when set in global config or `$OPENCODE_SANDBOX_CONFIG`, forces `enabled: true` and pins `allowBypass` to the device value, ignoring project-level overrides. |
+| `enabled` | `true` | Sandboxing is on by default. Set to `false` in device-level config or with `OPENCODE_SANDBOX_ENABLED=0` to disable; project-level config cannot turn it off. |
 | `addCurrentWorkingDirectory` | `true` | Grant the command's working directory read/write, plus git repo grants. |
 | `allowDevToolAccess` | `true` | Grant read-only tool/toolchain directories and read/write shared build caches. |
 | `allowTempStorage` | `true` | Grant the system temp directory (`$TMPDIR` or `/tmp`) read/write. |
@@ -217,7 +202,7 @@ Mirroring Copilot's `<sandbox is active>` guidance:
 
 - While sandboxing is enabled, `ctx.session.hook("context")` adds a system reminder to model requests:
   - sandbox is active and powered by MXC
-  - whether device policy enforcement is locked
+  - that project and workspace settings can only make the sandbox more restrictive
   - what filesystem/network restrictions apply
   - guidance not to attempt workarounds on permission, read-only filesystem, network, TLS, or connection errors, and to use the `sandbox_policy` tool (the OpenCode equivalent of Copilot's `/sandbox policy`)
   - the reminder is added once per request and never duplicated.
@@ -314,8 +299,7 @@ Network:
 | Copilot feature | Status in this plugin |
 | --- | --- |
 | Enable/disable sandbox, enabled by default | ✅ `sandbox.enabled`, env overrides |
-| Device-level lock against project-level disable | ✅ `sandbox.enforce` in global config / `$OPENCODE_SANDBOX_CONFIG` / `OPENCODE_SANDBOX_ENFORCE` |
-| Project config can only tighten, never loosen | ✅ restrictive composition for paths, hosts, booleans, env, capabilities, and ignored loosening attempts |
+| Project config can only tighten, never loosen | ✅ always on (no `enforce` switch): restrictive composition for paths, hosts, booleans, env, capabilities, and ignored loosening attempts |
 | Working directory read/write | ✅ |
 | Git repo read-only root + read/write `.git` | ✅ |
 | Git config/hooks/settings lock | ✅ (including `core.hooksPath`) |

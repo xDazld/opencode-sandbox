@@ -43,7 +43,6 @@ export const SANDBOX_CONFIG_FILENAME = "sandbox.json"
 export function createDefaultSandboxConfig() {
   return {
     enabled: true,
-    enforce: false,
     addCurrentWorkingDirectory: true,
     sandboxMcpServers: true,
     computerUseBypass: false,
@@ -149,9 +148,12 @@ export function normalizeSandboxConfig(input) {
     config.userPolicy.seatbelt = deepMerge(config.userPolicy.seatbelt, legacySeatbelt)
   }
 
+  // `enforce` is intentionally not a setting: project-level config is always
+  // composed restrictively. Drop it if an older config file still contains it.
+  delete config.enforce
+
   const booleans = [
     "enabled",
-    "enforce",
     "addCurrentWorkingDirectory",
     "sandboxMcpServers",
     "computerUseBypass",
@@ -305,7 +307,8 @@ function intersectArrays(base, allowed) {
  * device-level config so that the project can only add restrictions.
  *
  * Rules:
- *   - enabled/enforce stay true
+ *   - enabled can only be turned on, never off (if the device baseline is off,
+ *     a project may enable sandboxing, which is more restrictive)
  *   - "true is less restrictive" booleans (allowBypass, addCurrentWorkingDirectory,
  *     allowDevToolAccess, allowTempStorage, auth.*, network.allowOutbound,
  *     network.allowLocalNetwork, seatbelt.keychainAccess) are AND-ed
@@ -326,9 +329,12 @@ export function composeRestrictiveConfig(baseRaw = {}, overlayRaw = {}) {
   const result = structuredClone(base)
   const ignored = []
 
-  result.enabled = true
-  result.enforce = true
-  if (hasPath(overlay, ["enabled"]) && getPath(overlay, ["enabled"]) === false) ignored.push("enabled")
+  const baseEnabled = result.enabled === true
+  const overlayEnabled = getPath(overlay, ["enabled"])
+  if (typeof overlayEnabled === "boolean") {
+    if (baseEnabled && overlayEnabled === false) ignored.push("enabled")
+    result.enabled = baseEnabled || overlayEnabled
+  }
 
   // Booleans where true is less restrictive: false from either source wins.
   const lessRestrictiveTrue = [
@@ -505,18 +511,16 @@ function parseEnvToggle(value) {
 /**
  * Load the effective sandbox configuration.
  *
- * Device/global enforcement: `enforce: true` in the global config
- * (`~/.config/opencode/sandbox.json`), in an explicit
- * `$OPENCODE_SANDBOX_CONFIG` file, or via `OPENCODE_SANDBOX_ENFORCE=1` forces
- * `enabled: true` and pins `allowBypass` to the device-level value after all
- * project files, plugin options and disable environment toggles are merged.
- * Project-level `enforce` values are ignored.
+ * The device/global config (`~/.config/opencode/sandbox.json` and
+ * `$OPENCODE_SANDBOX_CONFIG`) is the trusted baseline. Project files and
+ * plugin options are composed restrictively on top of it (see
+ * composeRestrictiveConfig), so a project can only tighten the sandbox.
+ * Device-level environment toggles configure the baseline before composition.
  *
- * @returns {{ sandbox: object, sources: string[], enforced: boolean }}
+ * @returns {{ sandbox: object, sources: string[], ignored: string[] }}
  */
 export function loadSandboxConfig({ options, directory, env = process.env } = {}) {
   const sources = []
-  let orderedMerged = {}
   let deviceConfig = {}
   let projectConfig = {}
 
@@ -532,7 +536,6 @@ export function loadSandboxConfig({ options, directory, env = process.env } = {}
     const parsed = readJsonFile(file)
     if (parsed === undefined) continue
     const value = unwrap(parsed)
-    orderedMerged = deepMerge(orderedMerged, value)
     if (isDeviceFile(file)) deviceConfig = deepMerge(deviceConfig, value)
     else projectConfig = deepMerge(projectConfig, value)
     sources.push(file)
@@ -541,44 +544,26 @@ export function loadSandboxConfig({ options, directory, env = process.env } = {}
   const optionConfig = pickSandboxOptions(options)
   if (optionConfig && Object.keys(optionConfig).length > 0) {
     const value = unwrap(optionConfig)
-    orderedMerged = deepMerge(orderedMerged, value)
     projectConfig = deepMerge(projectConfig, value)
     sources.push("plugin options")
   }
 
-  const envEnforce = parseEnvToggle(env.OPENCODE_SANDBOX_ENFORCE)
-  const enforced = envEnforce !== undefined ? envEnforce : deviceConfig.enforce === true
-  if (envEnforce !== undefined) sources.push("environment (enforce)")
-
-  let merged
-  let ignored = []
-  if (enforced) {
-    // Device/global policy is the baseline. Project files and plugin options
-    // may only narrow it, never loosen it.
-    const composed = composeRestrictiveConfig(deviceConfig, projectConfig)
-    merged = composed.sandbox
-    ignored = composed.ignored
-  } else {
-    merged = orderedMerged
-    const envToggle = parseEnvToggle(env.OPENCODE_SANDBOX_ENABLED ?? env.OPENCODE_SANDBOX)
-    if (envToggle !== undefined) {
-      merged = deepMerge(merged, { enabled: envToggle })
-      sources.push("environment")
-    }
-    if (parseEnvToggle(env.OPENCODE_SANDBOX_DISABLE) === true) {
-      merged = deepMerge(merged, { enabled: false })
-      sources.push("environment")
-    }
+  // Device-level environment toggles configure the trusted baseline only.
+  const envToggle = parseEnvToggle(env.OPENCODE_SANDBOX_ENABLED ?? env.OPENCODE_SANDBOX)
+  if (envToggle !== undefined) {
+    deviceConfig = deepMerge(deviceConfig, { enabled: envToggle })
+    sources.push("environment")
+  }
+  if (parseEnvToggle(env.OPENCODE_SANDBOX_DISABLE) === true) {
+    deviceConfig = deepMerge(deviceConfig, { enabled: false })
+    sources.push("environment")
   }
 
-  merged.enforce = enforced
-  if (enforced) {
-    // A device/global lock wins over project settings and environment toggles.
-    merged.enabled = true
-  }
-
-  const sandbox = normalizeSandboxConfig(merged)
-  return { sandbox, sources, enforced, ignored }
+  // Device/global policy is the baseline. Project files and plugin options
+  // may only narrow it, never loosen it.
+  const composed = composeRestrictiveConfig(deviceConfig, projectConfig)
+  const sandbox = normalizeSandboxConfig(composed.sandbox)
+  return { sandbox, sources, ignored: composed.ignored }
 }
 
 /**
