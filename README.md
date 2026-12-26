@@ -256,22 +256,56 @@ Network:
 
 ## Publishing
 
-The repository includes `.github/workflows/publish.yml`, which publishes the package to npm with provenance.
+### Install directly from GitHub (no npm account needed)
 
-Setup:
+OpenCode can install plugins from Git package specifications. Once this repository is pushed to GitHub, users can install it directly:
+
+```bash
+opencode plugin add github:<owner>/<repo>#main
+opencode plugin add github:<owner>/<repo>#v0.1.0
+```
+
+Or in `opencode.json(c)`:
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": ["github:<owner>/<repo>#v0.1.0"]
+}
+```
+
+- Use a tag or full commit hash (for example `#v0.1.0`) for a pinned, reproducible install.
+- `#main` follows the branch.
+- Private repositories work through the user's existing Git credentials.
+- This requires no npm signup and no registry.
+
+### GitHub Release automation
+
+`.github/workflows/publish.yml` runs on matching `v*` tag pushes:
+
+1. Runs `npm test`.
+2. Verifies that the tag name matches `package.json`'s `version` (`v0.1.0` ↔ `0.1.0`).
+3. Packs the package with `npm pack` into `dist/`.
+4. Creates (or updates) a GitHub Release for the tag and uploads the packed `.tgz` using the built-in `GITHUB_TOKEN` (`contents: write`).
+5. If an `NPM_TOKEN` repository secret is configured, it also runs `npm publish --access public --provenance`; otherwise it skips npm with a notice and the GitHub Release remains the distribution point.
+
+To cut a GitHub-only release:
+
+```bash
+npm version patch --no-git-tag-version
+git add package.json package-lock.json
+git commit -m "Release v0.1.1"
+git tag v0.1.1
+git push origin main --tags
+```
+
+You can also run the workflow manually from GitHub Actions (Actions → **Publish** → **Run workflow**): `dry_run` runs `npm publish --dry-run` only when `NPM_TOKEN` is configured, and does not create a GitHub Release.
+
+### Optional: publish to npm
+
 1. Create an npm access token that can publish `opencode-sandbox` (npmjs.com → Access Tokens; a granular token with read/write access to this package is recommended).
-2. Add it as a GitHub Actions secret named `NPM_TOKEN` in the repository settings.
-3. Bump `version` in `package.json`, commit, and push a matching tag:
-   ```bash
-   npm version patch --no-git-tag-version
-   git add package.json package-lock.json
-   git commit -m "Release v0.1.1"
-   git tag v0.1.1
-   git push origin main --tags
-   ```
-4. The workflow runs `npm test`, verifies that the `v*` tag matches `package.json`'s version, and runs `npm publish --access public --provenance`.
-
-You can also run the workflow manually from GitHub Actions (Actions → **Publish** → **Run workflow**) with `dry_run` checked to validate the publish without uploading the package.
+2. Add it as a GitHub Actions secret named `NPM_TOKEN`.
+3. Push a matching `v*` tag as above; the workflow will publish to npm with provenance in addition to creating the GitHub Release.
 
 ---
 

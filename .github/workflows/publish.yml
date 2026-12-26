@@ -7,22 +7,22 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "Run npm publish --dry-run without publishing"
+        description: "Dry run (pack and npm publish --dry-run only; no GitHub Release or real npm publish)"
         required: false
-        default: false
+        default: true
         type: boolean
 
 permissions:
-  contents: read
+  contents: write
   id-token: write
 
 concurrency:
-  group: npm-publish-${{ github.workflow }}-${{ github.ref }}
+  group: publish-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   publish:
-    name: Test and publish to npm
+    name: Test, release on GitHub, and optionally publish to npm
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -50,18 +50,53 @@ jobs:
             exit 1
           fi
 
-      - name: Set repository metadata for provenance
+      - name: Set repository metadata
         run: |
           npm pkg set repository.type=git "repository.url=git+https://github.com/${GITHUB_REPOSITORY}.git"
 
+      - name: Pack tarball
+        run: |
+          mkdir -p dist
+          npm pack --pack-destination dist
+
+      - name: Check npm token
+        id: npm_auth
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -n "${NPM_TOKEN}" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') && (github.event_name != 'workflow_dispatch' || !inputs.dry_run)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" dist/*.tgz --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" dist/*.tgz \
+              --title "${GITHUB_REF_NAME}" \
+              --generate-notes \
+              --verify-tag
+          fi
+
       - name: Publish to npm (dry run)
-        if: github.event_name == 'workflow_dispatch' && inputs.dry_run
+        if: steps.npm_auth.outputs.configured == 'true' && github.event_name == 'workflow_dispatch' && inputs.dry_run
         run: npm publish --access public --provenance --dry-run
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
       - name: Publish to npm
-        if: github.event_name != 'workflow_dispatch' || !inputs.dry_run
+        if: steps.npm_auth.outputs.configured == 'true' && startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run
         run: npm publish --access public --provenance
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+      - name: Report skipped npm publish
+        if: steps.npm_auth.outputs.configured != 'true'
+        run: |
+          echo "::notice::NPM_TOKEN is not configured; skipping npm publish. The plugin is available from the GitHub Release and can be installed with: opencode plugin add github:${GITHUB_REPOSITORY}"
