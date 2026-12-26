@@ -85,7 +85,9 @@ export default Plugin.define({
     // Shell commands
     // ------------------------------------------------------------------
     const shellRegistration = await ctx.shell.hook("create.before", async (event) => {
-      if (event.shell === RUNNER_PATH) return
+      // Guard against running twice (e.g. a project-local copy plus a globally
+      // configured copy of this plugin): the first hook wins.
+      if (event.shell === RUNNER_PATH || event.env?.OPENCODE_SANDBOX_WRAPPED === "1") return
       const { policy, sandbox } = policyFor(event.cwd, event.env ?? process.env, { prepare: true })
       if (!sandbox.enabled || !policy) return
 
@@ -110,6 +112,7 @@ export default Plugin.define({
       env.OPENCODE_SANDBOX_CWD = originalCwd
       env.OPENCODE_SANDBOX_TIMEOUT = String(event.timeout ?? 0)
       env.OPENCODE_SANDBOX_MODE = "shell"
+      env.OPENCODE_SANDBOX_WRAPPED = "1"
       if (DEBUG) env.OPENCODE_SANDBOX_DEBUG = "1"
       event.env = env
       event.shell = RUNNER_PATH
@@ -178,6 +181,7 @@ export default Plugin.define({
     let toolRegistration
     try {
       toolRegistration = await ctx.tool.transform((editor) => {
+        if (editor.list().some((tool) => tool.name === "sandbox_policy")) return
         editor.add({
           name: "sandbox_policy",
           description:

@@ -128,6 +128,22 @@ test("shell hook rewrites the executable and passes the resolved policy", async 
   assert.equal(event.command, "echo hi")
 })
 
+test("shell hook does not wrap twice when another plugin copy already wrapped the event", async (t) => {
+  const dir = tempDir(t)
+  const fake = makeFakeContext(dir, { sandbox: { enabled: true } })
+  await plugin.setup(fake.ctx)
+  const event = {
+    command: "echo hi",
+    cwd: dir,
+    timeout: 5000,
+    shell: "/bin/bash",
+    env: { ...process.env, OPENCODE_SANDBOX_WRAPPED: "1" },
+  }
+  const before = { ...event, env: { ...event.env } }
+  await fake.shellHooks["create.before"](event)
+  assert.deepEqual(event, before)
+})
+
 test("allowBypass marker only bypasses when allowBypass is enabled", async (t) => {
   const dir = tempDir(t)
   const disabled = makeFakeContext(dir, { sandbox: { enabled: true, allowBypass: false } })
