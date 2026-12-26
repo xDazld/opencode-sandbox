@@ -18,6 +18,7 @@ import os from "node:os"
 import path from "node:path"
 import { createConfigFromPolicy, getPlatformSupport, spawnSandboxFromConfig } from "@microsoft/mxc-sdk"
 import { prepareExtraCaCertificates } from "./ca.js"
+import { applyGitConfigEnv, prepareGitConfig } from "./git-config.js"
 import { startSandboxProxy } from "./proxy.js"
 
 const INTERNAL_PREFIX = "OPENCODE_SANDBOX_"
@@ -167,9 +168,16 @@ async function main() {
       }
     }
 
-    if (policy.auth && policy.auth.git === false && policy.platform !== "windows") {
-      childEnv.GIT_CONFIG_GLOBAL = "/dev/null"
-    }
+    const gitConfig = prepareGitConfig({
+      cwd,
+      env: process.env,
+      authGit: policy.auth?.git === true,
+    })
+    Object.assign(childEnv, gitConfig.env)
+    applyGitConfigEnv(childEnv, gitConfig.entries)
+    debugLog(
+      `git identity restored: ${gitConfig.identity.name ?? "(none)"} <${gitConfig.identity.email ?? "(none)"}>`,
+    )
 
     const readonlyPaths = [...(policy.filesystem?.readonlyPaths ?? [])]
     // The child must be able to read the combined CA bundle even when temp

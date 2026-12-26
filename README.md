@@ -203,13 +203,37 @@ OPENCODE_SANDBOX_BYPASS=1 some-command ...
 
 This runs `some-command ...` unsandboxed only when `sandbox.allowBypass` is `true`. With the default `false`, the marker is passed through to the sandbox and the command stays sandboxed. There is no approval prompt in this implementation; treat `allowBypass: true` as trusting the agent with an unsandboxed escape hatch.
 
+### Git configuration inside the sandbox
+
+Mirroring Copilot's Git handling (without any additional dependencies):
+
+- Host global Git config is isolated: the sandboxed command runs with `GIT_CONFIG_GLOBAL=/dev/null` (`NUL` on Windows), `core.excludesFile` and `core.attributesFile` pointed at the null device, and `credential.helper` reset.
+- When `sandbox.auth.git` is `true` (the default), the runner reads selected host Git config values outside the sandbox with `git config --get` and re-applies them inside the sandbox through `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_n` / `GIT_CONFIG_VALUE_n`:
+  - `user.name`, `user.email`
+  - `committer.name`, `committer.email`
+  - `pull.rebase`
+  - `commit.gpgsign`
+  - `gpg.program`
+- Because host lookup uses normal Git precedence, repo-local `.git/config` values win over your global `~/.gitconfig`, and if neither is set no identity is injected.
+- Existing `GIT_CONFIG_*` environment entries from the host are preserved and the restored entries are appended.
+- When `sandbox.auth.git` is `false`, host identity is **not** restored; Git inside the sandbox only sees repo-local `.git/config` identity (which remains readable but read-only) or `GIT_AUTHOR_*` / `GIT_COMMITTER_*` environment variables you set yourself.
+
+For example, with `auth.git: true`:
+
+```sh
+# Inside the sandbox
+git config user.name        # -> your host user.name
+git config --global user.name  # exits 1: global config is isolated
+git commit -m "msg"         # author/committer use restored identity
+```
+
 ### Credentials
 
-Credential masking (`auth.git`, `auth.gh`, and `credentials.envVars`) is **not implemented**. It was intentionally dropped together with the `node-forge` dependency that the TLS-intercepting credential CA required. The settings are accepted for Copilot config compatibility and reported as **not enforced** by the `sandbox_policy` tool and the CLI policy report.
+Credential masking (`auth.git` authentication injection, `auth.gh`, and `credentials.envVars`) is **not implemented**. It was intentionally dropped together with the `node-forge` dependency that the TLS-intercepting credential CA required. The settings are accepted for Copilot config compatibility and reported as **not enforced** by the `sandbox_policy` tool and the CLI policy report.
 
 Consequences:
 - Sandboxed commands inherit the host environment unchanged, except for variables listed in `secretEnvVars`, which are removed.
-- No placeholder `GH_TOKEN`, no fake `http.<url>.extraheader`, and no sentinel substitution in HTTPS headers.
+- No placeholder `GH_TOKEN`, no fake `http.<url>.extraheader` for authentication, and no sentinel substitution in HTTPS headers. Git author identity restoration works independently of credential masking.
 - Upstream proxy credentials (`userPolicy.network.proxy.username` / `password`) still work; `${VAR}` expansion is supported. OS keychain references like `${secret:...}` are rejected with a clear error.
 - Host allow/block rules, upstream HTTP(S) proxy chaining, and `extraCaCertificates` still work through the local filtering proxy.
 
@@ -264,6 +288,7 @@ Network:
 | Working directory read/write | ✅ |
 | Git repo read-only root + read/write `.git` | ✅ |
 | Git config/hooks/settings lock | ✅ (including `core.hooksPath`) |
+| Host Git config isolation + host author identity restoration when `auth.git` is on | ✅ `GIT_CONFIG_GLOBAL` + `GIT_CONFIG_*` env entries, no extra dependencies |
 | Temp directory grant / opt-out | ✅ |
 | Dev-tool PATH/toolchain discovery | ✅ (MXC helper + Copilot env var list) |
 | Shared build cache grants | ✅ common caches |
@@ -349,8 +374,8 @@ npm test
 ```
 
 The test suite includes:
-- Unit tests for config merging/validation, path expansion, policy assembly, path enforcement, host-rule evaluation, the local filtering proxy (including host rules, upstream CONNECT chaining, upstream credentials, and CA bundle validation).
-- Real end-to-end tests that invoke the OpenCode plugin hook and then run commands through the MXC launcher on the host (when MXC is supported), covering filesystem denial, missing denied paths, network denial, host allow/block rules through the proxy, exec/MCP mode, and timeout reporting.
+- Unit tests for config merging/validation, path expansion, policy assembly, path enforcement, host-rule evaluation, the local filtering proxy (including host rules, upstream CONNECT chaining, upstream credentials, and CA bundle validation), and Git config isolation/identity restoration.
+- Real end-to-end tests that invoke the OpenCode plugin hook and then run commands through the MXC launcher on the host (when MXC is supported), covering filesystem denial, missing denied paths, network denial, host allow/block rules through the proxy, restored Git identity, exec/MCP mode, and timeout reporting.
 
 Manual CLI sanity checks:
 

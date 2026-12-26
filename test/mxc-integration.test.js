@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { spawn } from "node:child_process"
+import { execFileSync, spawn } from "node:child_process"
 import fs from "node:fs"
 import http from "node:http"
 import os from "node:os"
@@ -12,6 +12,18 @@ import { loadSandboxConfig } from "../src/config.js"
 import { resolveEffectivePolicy } from "../src/policy.js"
 
 const RUNNER_PATH = fileURLToPath(new URL("../src/runner.js", import.meta.url))
+
+// Isolate from the developer machine's global OpenCode/sandbox config.
+const TEST_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-sandbox-test-home-"))
+process.env.HOME = TEST_HOME
+process.env.XDG_CONFIG_HOME = path.join(TEST_HOME, ".config")
+process.on("exit", () => {
+  try {
+    fs.rmSync(TEST_HOME, { recursive: true, force: true })
+  } catch {
+    // ignore
+  }
+})
 
 const support = (() => {
   try {
@@ -304,6 +316,70 @@ test("end-to-end: exec mode (MCP) streams stdin/stdout inside the sandbox", { sk
   const exitCode = await new Promise((resolve) => child.on("close", resolve))
   assert.equal(exitCode, 0, stderr)
   assert.equal(stdout.trim(), "EXEC-OK:hello-stdin:ENOENT")
+})
+
+test("end-to-end: auth.git restores host identity and isolates global Git config", { skip }, async (t) => {
+  const ws = setupWorkspace(t)
+  execFileSync("git", ["init", "-q"], { cwd: ws.work })
+  fs.writeFileSync(
+    path.join(ws.home, ".gitconfig"),
+    "[user]\n\tname = Host User\n\temail = host@example.com\n[pull]\n\trebase = true\n",
+  )
+  const sandbox = {
+    ...baseSandbox,
+    auth: { git: true, gh: false },
+    userPolicy: { network: { allowOutbound: false, allowLocalNetwork: false } },
+  }
+  const command = [
+    'echo "name=$(git config user.name)"',
+    'echo "email=$(git config user.email)"',
+    'echo "rebase=$(git config pull.rebase)"',
+    'echo "excludes=$(git config core.excludesFile)"',
+    'git config --global user.name 2>&1; echo "global_exit=$?"',
+    "printf 'commit-content\\n' > file.txt",
+    "git add file.txt",
+    'git commit -q -m "sandbox commit"',
+    "git log -1 --format='author=%an <%ae>|committer=%cn <%ce>'",
+  ].join("; ")
+  const result = await runSandboxed({
+    directory: ws.work,
+    sandbox,
+    command,
+    extraEnv: { HOME: ws.home, TMPDIR: ws.tmp },
+  })
+  assert.equal(result.code, 0, result.stderr + result.stdout)
+  assert.match(result.stdout, /name=Host User/)
+  assert.match(result.stdout, /email=host@example\.com/)
+  assert.match(result.stdout, /rebase=true/)
+  assert.match(result.stdout, /excludes=\/dev\/null/)
+  assert.match(result.stdout, /global_exit=1/)
+  assert.match(result.stdout, /author=Host User <host@example\.com>\|committer=Host User <host@example\.com>/)
+})
+
+test("end-to-end: auth.git off does not restore host identity", { skip }, async (t) => {
+  const ws = setupWorkspace(t)
+  execFileSync("git", ["init", "-q"], { cwd: ws.work })
+  fs.writeFileSync(path.join(ws.home, ".gitconfig"), "[user]\n\tname = Host User\n\temail = host@example.com\n")
+  const sandbox = {
+    ...baseSandbox,
+    auth: { git: false, gh: false },
+    userPolicy: { network: { allowOutbound: false, allowLocalNetwork: false } },
+  }
+  const command = [
+    "printf 'name=<%s>\\n' \"$(git config user.name)\"",
+    "printf 'email=<%s>\\n' \"$(git config user.email)\"",
+    "git var GIT_AUTHOR_IDENT >/dev/null 2>&1; echo \"author_exit=$?\"",
+  ].join("; ")
+  const result = await runSandboxed({
+    directory: ws.work,
+    sandbox,
+    command,
+    extraEnv: { HOME: ws.home, TMPDIR: ws.tmp },
+  })
+  assert.equal(result.code, 0, result.stderr + result.stdout)
+  assert.match(result.stdout, /name=<>/)
+  assert.match(result.stdout, /email=<>/)
+  assert.match(result.stdout, /author_exit=128/)
 })
 
 test("end-to-end: shell timeout is reported by MXC", { skip }, async (t) => {

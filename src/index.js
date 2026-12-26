@@ -15,6 +15,9 @@ import { enforceToolPaths } from "./path-policy.js"
 
 const RUNNER_PATH = fileURLToPath(new URL("./runner.js", import.meta.url))
 const DEBUG = process.env.OPENCODE_SANDBOX_DEBUG === "1"
+// Shared across duplicate plugin copies in the same process, without relying on
+// an environment variable a child process could inherit.
+const WRAPPED_EVENT = Symbol.for("opencode-sandbox.wrapped")
 
 function findNodeExecutable(env, configured) {
   if (configured) return configured
@@ -87,7 +90,7 @@ export default Plugin.define({
     const shellRegistration = await ctx.shell.hook("create.before", async (event) => {
       // Guard against running twice (e.g. a project-local copy plus a globally
       // configured copy of this plugin): the first hook wins.
-      if (event.shell === RUNNER_PATH || event.env?.OPENCODE_SANDBOX_WRAPPED === "1") return
+      if (event.shell === RUNNER_PATH || event[WRAPPED_EVENT] === true) return
       const { policy, sandbox } = policyFor(event.cwd, event.env ?? process.env, { prepare: true })
       if (!sandbox.enabled || !policy) return
 
@@ -112,10 +115,10 @@ export default Plugin.define({
       env.OPENCODE_SANDBOX_CWD = originalCwd
       env.OPENCODE_SANDBOX_TIMEOUT = String(event.timeout ?? 0)
       env.OPENCODE_SANDBOX_MODE = "shell"
-      env.OPENCODE_SANDBOX_WRAPPED = "1"
       if (DEBUG) env.OPENCODE_SANDBOX_DEBUG = "1"
       event.env = env
       event.shell = RUNNER_PATH
+      event[WRAPPED_EVENT] = true
     })
 
     // ------------------------------------------------------------------

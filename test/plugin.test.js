@@ -5,6 +5,18 @@ import path from "node:path"
 import test from "node:test"
 import plugin from "../src/index.js"
 
+// Isolate from the developer machine's global OpenCode/sandbox config.
+const TEST_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-sandbox-test-home-"))
+process.env.HOME = TEST_HOME
+process.env.XDG_CONFIG_HOME = path.join(TEST_HOME, ".config")
+process.on("exit", () => {
+  try {
+    fs.rmSync(TEST_HOME, { recursive: true, force: true })
+  } catch {
+    // ignore
+  }
+})
+
 function makeFakeContext(directory, options) {
   const hooks = {}
   const shellHooks = {}
@@ -137,8 +149,9 @@ test("shell hook does not wrap twice when another plugin copy already wrapped th
     cwd: dir,
     timeout: 5000,
     shell: "/bin/bash",
-    env: { ...process.env, OPENCODE_SANDBOX_WRAPPED: "1" },
+    env: { ...process.env },
   }
+  event[Symbol.for("opencode-sandbox.wrapped")] = true
   const before = { ...event, env: { ...event.env } }
   await fake.shellHooks["create.before"](event)
   assert.deepEqual(event, before)

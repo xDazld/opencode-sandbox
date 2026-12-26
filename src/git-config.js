@@ -1,0 +1,112 @@
+/**
+ * Git configuration isolation and host identity restoration inside the sandbox.
+ *
+ * Mirrors Copilot's Git environment handling without any extra dependencies:
+ *   - global config is isolated with GIT_CONFIG_GLOBAL=/dev/null
+ *   - core.excludesFile, core.attributesFile and credential.helper are isolated
+ *   - when sandbox.auth.git is enabled, selected host values (most importantly
+ *     user.name / user.email) are re-applied via GIT_CONFIG_* env entries
+ *   - existing GIT_CONFIG_* entries from the host environment are preserved
+ */
+
+import { spawnSync } from "node:child_process"
+
+export const GIT_DEV_NULL = process.platform === "win32" ? "NUL" : "/dev/null"
+
+export const ISOLATED_GIT_CONFIG = Object.freeze([
+  { key: "core.excludesFile", value: GIT_DEV_NULL },
+  { key: "core.attributesFile", value: GIT_DEV_NULL },
+  { key: "credential.helper", value: "" },
+])
+
+/**
+ * Host config keys Copilot restores into the sandboxed Git environment when
+ * sandbox.auth.git is enabled. Identity is the important part; the remaining
+ * keys preserve expected local Git behavior.
+ */
+export const RESTORED_GIT_CONFIG_KEYS = Object.freeze([
+  "user.name",
+  "user.email",
+  "committer.name",
+  "committer.email",
+  "pull.rebase",
+  "commit.gpgsign",
+  "gpg.program",
+])
+
+/**
+ * Default host reader: runs `git config --get <key>` outside the sandbox with
+ * the command's environment and working directory.
+ */
+export function readHostGitConfigValue({ cwd, env = process.env, key } = {}) {
+  try {
+    const result = spawnSync("git", ["config", "--get", key], {
+      cwd,
+      env: { ...env, GIT_TERMINAL_PROMPT: "0" },
+      encoding: "utf8",
+      timeout: 3000,
+    })
+    if (result.error || result.status !== 0 || typeof result.stdout !== "string") return undefined
+    const value = result.stdout.replace(/\r?\n$/, "")
+    return value.length > 0 ? value : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Build the Git config entries for a sandboxed child.
+ *
+ * @param {object} params
+ * @param {string} params.cwd
+ * @param {object} [params.env]
+ * @param {boolean} [params.authGit]
+ * @param {(input: { cwd: string, env: object, key: string }) => string | undefined} [params.readConfig]
+ * @returns {{ env: Record<string,string>, entries: Array<{ key: string, value: string }>,
+ *             identity: { name?: string, email?: string } }}
+ */
+export function prepareGitConfig({
+  cwd,
+  env = process.env,
+  authGit = false,
+  readConfig = readHostGitConfigValue,
+} = {}) {
+  const entries = ISOLATED_GIT_CONFIG.map((entry) => ({ ...entry }))
+  const identity = {}
+
+  if (authGit) {
+    for (const key of RESTORED_GIT_CONFIG_KEYS) {
+      const value = readConfig({ cwd, env, key })
+      if (value === undefined || value === null || value === "") continue
+      entries.push({ key, value: String(value) })
+      if (key === "user.name") identity.name = String(value)
+      if (key === "user.email") identity.email = String(value)
+    }
+  }
+
+  return {
+    // Global config is isolated even when auth.git is enabled; restored values
+    // are layered through GIT_CONFIG_KEY_* / GIT_CONFIG_VALUE_* instead.
+    env: { GIT_CONFIG_GLOBAL: GIT_DEV_NULL },
+    entries,
+    identity,
+  }
+}
+
+/**
+ * Append git config entries to a child environment using Git's
+ * GIT_CONFIG_COUNT / GIT_CONFIG_KEY_n / GIT_CONFIG_VALUE_n mechanism,
+ * preserving any entries the host environment already provided.
+ */
+export function applyGitConfigEnv(env, entries) {
+  if (!entries || entries.length === 0) return env
+  let count = Number.parseInt(env.GIT_CONFIG_COUNT || "0", 10)
+  if (!Number.isInteger(count) || count < 0) count = 0
+  for (const entry of entries) {
+    env[`GIT_CONFIG_KEY_${count}`] = entry.key
+    env[`GIT_CONFIG_VALUE_${count}`] = entry.value ?? ""
+    count += 1
+  }
+  env.GIT_CONFIG_COUNT = String(count)
+  return env
+}
