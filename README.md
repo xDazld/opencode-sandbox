@@ -254,6 +254,27 @@ Network:
 
 ---
 
+## Publishing
+
+The repository includes `.github/workflows/publish.yml`, which publishes the package to npm with provenance.
+
+Setup:
+1. Create an npm access token that can publish `opencode-sandbox` (npmjs.com → Access Tokens; a granular token with read/write access to this package is recommended).
+2. Add it as a GitHub Actions secret named `NPM_TOKEN` in the repository settings.
+3. Bump `version` in `package.json`, commit, and push a matching tag:
+   ```bash
+   npm version patch --no-git-tag-version
+   git add package.json package-lock.json
+   git commit -m "Release v0.1.1"
+   git tag v0.1.1
+   git push origin main --tags
+   ```
+4. The workflow runs `npm test`, verifies that the `v*` tag matches `package.json`'s version, and runs `npm publish --access public --provenance`.
+
+You can also run the workflow manually from GitHub Actions (Actions → **Publish** → **Run workflow**) with `dry_run` checked to validate the publish without uploading the package.
+
+---
+
 ## Development
 
 ```bash
