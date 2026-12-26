@@ -445,8 +445,13 @@ export function resolveEffectivePolicy({ sandbox, cwd, env = process.env, platfo
     const repo = findGitRepo(resolvedCwd)
     if (repo) {
       const gitGrants = { readonlyPaths: [], readwritePaths: [] }
-      addPath(readonlyPaths, repo.repoRoot)
-      addPath(gitGrants.readonlyPaths, repo.repoRoot)
+      // Only the repository above the working directory is read-only. When
+      // cwd is the repository root, adding it to both lists could make MXC
+      // apply the read-only mount to the working directory itself.
+      if (repo.repoRoot !== resolvedCwd) {
+        addPath(readonlyPaths, repo.repoRoot)
+        addPath(gitGrants.readonlyPaths, repo.repoRoot)
+      }
       addPath(readwritePaths, repo.gitDir)
       addPath(gitGrants.readwritePaths, repo.gitDir)
 

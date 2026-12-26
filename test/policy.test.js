@@ -132,6 +132,22 @@ test("resolveEffectivePolicy mirrors Copilot's default filesystem grants", { ski
   assert.match(report, /allowOutbound: true/)
 })
 
+test("repository root is read/write when it is the working directory", { skip: !linux }, (t) => {
+  const ws = setupWorkspace(t)
+  const env = { ...process.env, HOME: ws.home }
+  const { sandbox } = loadSandboxConfig({
+    options: { sandbox: { enabled: true, allowDevToolAccess: false, allowTempStorage: false } },
+    directory: ws.repo,
+    env,
+  })
+  const policy = resolveEffectivePolicy({ sandbox, cwd: ws.repo, workspace: ws.repo, env, platform: "linux", prepare: false })
+  assert.ok(policy.filesystem.readwritePaths.includes(ws.repo))
+  assert.ok(!policy.filesystem.readonlyPaths.includes(ws.repo))
+  assert.ok(policy.filesystem.readonlyPaths.includes(path.join(ws.repo, ".git", "config")))
+  assert.ok(policy.filesystem.readonlyPaths.includes(path.join(ws.repo, ".git", "hooks")))
+  assert.ok(policy.filesystem.readwritePaths.includes(path.join(ws.repo, ".git")))
+})
+
 test("allowDevToolAccess / addCurrentWorkingDirectory / allowTempStorage toggles remove automatic grants", { skip: !linux }, (t) => {
   const ws = setupWorkspace(t)
   const env = {
