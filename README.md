@@ -18,7 +18,14 @@ This plugin ports Copilot CLI's sandbox policy model and configuration shape to 
 npm install
 ```
 
-For a project-local plugin, keep this package in the project and load it from `.opencode/plugins/` (this repository already contains `.opencode/plugins/opencode-sandbox/index.js`, which re-exports `src/index.js`). OpenCode loads files under `.opencode/plugins/` automatically.
+For a project-local plugin, add the package directory to `opencode.json(c)` (`"plugins": ["./opencode-sandbox"]`) or place a small loader under `.opencode/plugins/`:
+
+```js
+// .opencode/plugins/opencode-sandbox/index.js
+export { default } from "/absolute/path/to/opencode-sandbox/src/index.js"
+```
+
+OpenCode loads files under `.opencode/plugins/` automatically. Do not load the same copy both locally and through the global `plugins` config at the same time; the shell hook is guarded against double-wrapping, but OpenCode will list the plugin twice.
 
 To load a published or external copy, add it to `opencode.json(c)`:
 
