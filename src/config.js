@@ -42,7 +42,7 @@ export const SANDBOX_CONFIG_FILENAME = "sandbox.json"
 
 export function createDefaultSandboxConfig() {
   return {
-    enabled: false,
+    enabled: true,
     addCurrentWorkingDirectory: true,
     sandboxMcpServers: true,
     computerUseBypass: false,

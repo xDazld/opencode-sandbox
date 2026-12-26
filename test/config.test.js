@@ -18,9 +18,9 @@ function tempDir(t) {
   return dir
 }
 
-test("default sandbox config matches Copilot defaults", () => {
+test("default sandbox config matches Copilot defaults, with sandboxing enabled by default", () => {
   const config = createDefaultSandboxConfig()
-  assert.equal(config.enabled, false)
+  assert.equal(config.enabled, true)
   assert.equal(config.addCurrentWorkingDirectory, true)
   assert.equal(config.allowDevToolAccess, true)
   assert.equal(config.allowTempStorage, true)

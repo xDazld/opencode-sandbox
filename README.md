@@ -8,7 +8,7 @@ GitHub Copilot-style **local sandboxing for OpenCode**, built on the same open-s
   - macOS: Seatbelt (`/usr/bin/sandbox-exec`).
   - Windows: ProcessContainer / BaseContainer.
 
-This plugin ports Copilot CLI's sandbox policy model and configuration shape to OpenCode's plugin hooks. It reads the same `sandbox` object shape Copilot stores in `settings.json` (wrapped in `{"sandbox": ...}` or bare).
+This plugin ports Copilot CLI's sandbox policy model and configuration shape to OpenCode's plugin hooks. It reads the same `sandbox` object shape Copilot stores in `settings.json` (wrapped in `{"sandbox": ...}` or bare). Unlike Copilot CLI, sandboxing is **enabled by default**; disable it with `"sandbox": { "enabled": false }` or `OPENCODE_SANDBOX_ENABLED=0`.
 
 ---
 
@@ -80,7 +80,7 @@ Defaults mirror Copilot CLI:
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `enabled` | `false` | Sandboxing is off until explicitly enabled, like Copilot. |
+| `enabled` | `true` | Sandboxing is on by default. Set to `false` (or `OPENCODE_SANDBOX_ENABLED=0`) to disable. |
 | `addCurrentWorkingDirectory` | `true` | Grant the command's working directory read/write, plus git repo grants. |
 | `allowDevToolAccess` | `true` | Grant read-only tool/toolchain directories and read/write shared build caches. |
 | `allowTempStorage` | `true` | Grant the system temp directory (`$TMPDIR` or `/tmp`) read/write. |
@@ -234,7 +234,7 @@ Network:
 
 | Copilot feature | Status in this plugin |
 | --- | --- |
-| Enable/disable sandbox, defaults off | ✅ `sandbox.enabled`, env overrides |
+| Enable/disable sandbox, enabled by default | ✅ `sandbox.enabled`, env overrides |
 | Working directory read/write | ✅ |
 | Git repo read-only root + read/write `.git` | ✅ |
 | Git config/hooks/settings lock | ✅ (including `core.hooksPath`) |
