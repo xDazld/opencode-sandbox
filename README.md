@@ -89,12 +89,20 @@ To make it impossible for project-level settings to turn the sandbox off, add `"
 
 Or set `OPENCODE_SANDBOX_ENFORCE=1`. You can also put the same `enforce` key in the file named by `OPENCODE_SANDBOX_CONFIG`.
 
-When device-level enforcement is active:
-- `enabled` is forced to `true` after all project files, plugin options, and `OPENCODE_SANDBOX_ENABLED=0` / `OPENCODE_SANDBOX_DISABLE=1` toggles are merged.
-- `allowBypass` is pinned to the device-level value (default `false`), so a project cannot enable the `OPENCODE_SANDBOX_BYPASS=1` escape hatch.
+When device-level enforcement is active, project-level config is composed **restrictively** on top of the device-level config (the global file + `$OPENCODE_SANDBOX_CONFIG` + `OPENCODE_SANDBOX_ENFORCE`):
+- `enabled` is forced to `true`; `enforce` stays `true`.
+- Booleans where `false` is safer are AND-ed: `allowBypass`, `addCurrentWorkingDirectory`, `allowDevToolAccess`, `allowTempStorage`, `computerUseBypass`, `auth.git`, `auth.gh`, `userPolicy.network.allowOutbound`, `userPolicy.network.allowLocalNetwork`, `userPolicy.seatbelt.keychainAccess`. A project can turn them off, never on when the device has them off.
+- Booleans where `true` is safer are OR-ed: `sandboxMcpServers`, `sandboxLspServers`, `sandboxExtensions`. A project can require sandboxing, never opt out.
+- `userPolicy.filesystem.deniedPaths` (including per-platform branches) are unioned.
+- `userPolicy.network.blockedHosts` are unioned.
+- `userPolicy.network.allowedHosts` may narrow an empty or existing allowlist; it can never widen it or clear a non-empty device allowlist.
+- `secretEnvVars` are unioned (removing more variables is more restrictive).
+- Project-level `userPolicy.filesystem.readwritePaths`, `readonlyPaths`, `enumeratePaths` (and platform branches) are dropped.
+- Project-level `userPolicy.network.extraCaCertificates`, `userPolicy.network.proxy`, `env`, `credentials.envVars`, and `containment` changes are ignored.
+- `userPolicy.capabilities`, `seatbelt.extraMachLookups`, and `seatbelt.extraMachRegisters` can only be narrowed by intersection.
+- Attempts to loosen the enforced config are listed in the policy report’s **Notes** as `project setting ignored (would loosen enforced sandbox): <field>`.
 - `enforce: true` in a project-level file or project plugin options is ignored; only the global file, `$OPENCODE_SANDBOX_CONFIG`, or the environment can lock or unlock the sandbox.
 - `sandbox_policy` and the CLI report `Enforced by device policy: yes (project settings cannot disable sandboxing)`.
-- Other policy fields (paths, network rules, etc.) still merge in the normal order; this lock specifically prevents disabling the sandbox or enabling bypass.
 
 To unlock, remove `"enforce": true` from the global config, or run with `OPENCODE_SANDBOX_ENFORCE=0`.
 
@@ -307,6 +315,7 @@ Network:
 | --- | --- |
 | Enable/disable sandbox, enabled by default | ✅ `sandbox.enabled`, env overrides |
 | Device-level lock against project-level disable | ✅ `sandbox.enforce` in global config / `$OPENCODE_SANDBOX_CONFIG` / `OPENCODE_SANDBOX_ENFORCE` |
+| Project config can only tighten, never loosen | ✅ restrictive composition for paths, hosts, booleans, env, capabilities, and ignored loosening attempts |
 | Working directory read/write | ✅ |
 | Git repo read-only root + read/write `.git` | ✅ |
 | Git config/hooks/settings lock | ✅ (including `core.hooksPath`) |

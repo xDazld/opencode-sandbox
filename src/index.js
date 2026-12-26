@@ -58,7 +58,7 @@ export default Plugin.define({
       loadSandboxConfig({ options: ctx.options, directory, env: process.env })
 
     const policyFor = (cwd, env, { prepare = false, directory = ctx.location.directory } = {}) => {
-      const { sandbox, sources } = readConfig(directory)
+      const { sandbox, sources, ignored } = readConfig(directory)
       if (!sandbox.enabled) return { sandbox, sources, policy: undefined }
       const policy = resolveEffectivePolicy({
         sandbox,
@@ -68,6 +68,12 @@ export default Plugin.define({
         platform: process.platform,
         prepare,
       })
+      if (Array.isArray(ignored) && ignored.length > 0) {
+        policy.notes = [
+          ...policy.notes,
+          ...ignored.map((field) => `project setting ignored (would loosen enforced sandbox): ${field}`),
+        ]
+      }
       return { sandbox, sources, policy }
     }
 
@@ -246,7 +252,7 @@ export default Plugin.define({
             "Show the effective OpenCode sandbox policy for the current directory: filesystem read/write, read-only and denied paths, network stance, host rules, and any settings that cannot be enforced.",
           input: { type: "object", properties: {}, additionalProperties: false },
           execute: async () => {
-            const { sandbox, sources } = readConfig()
+            const { sandbox, sources, ignored } = readConfig()
             if (!sandbox.enabled) {
               return {
                 content:
@@ -261,6 +267,12 @@ export default Plugin.define({
               platform: process.platform,
               prepare: false,
             })
+            if (Array.isArray(ignored) && ignored.length > 0) {
+              policy.notes = [
+                ...policy.notes,
+                ...ignored.map((field) => `project setting ignored (would loosen enforced sandbox): ${field}`),
+              ]
+            }
             const report = formatPolicyReport(policy)
             const configSources = sources.length > 0 ? sources : ["(defaults only)"]
             return {

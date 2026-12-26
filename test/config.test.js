@@ -4,6 +4,7 @@ import os from "node:os"
 import path from "node:path"
 import test from "node:test"
 import {
+  composeRestrictiveConfig,
   createDefaultSandboxConfig,
   deepMerge,
   expandConfigValue,
@@ -145,7 +146,7 @@ test("global enforce lock cannot be turned off by project files, plugin options 
   assert.equal(deviceBypass.sandbox.allowBypass, false)
 })
 
-test("device-level allowBypass controls bypass while enforced; project-only enforce is ignored", (t) => {
+test("under enforcement, project allowBypass can only restrict; project-only enforce is ignored", (t) => {
   const root = tempDir(t)
   const home = path.join(root, "home")
   const project = path.join(root, "project")
@@ -159,12 +160,24 @@ test("device-level allowBypass controls bypass while enforced; project-only enfo
     path.join(project, ".opencode", "sandbox.json"),
     JSON.stringify({ sandbox: { enabled: false, allowBypass: false } }),
   )
-  const locked = loadSandboxConfig({
+  const narrowed = loadSandboxConfig({
     directory: project,
     env: { ...process.env, HOME: home },
   })
-  assert.equal(locked.sandbox.enabled, true)
-  assert.equal(locked.sandbox.allowBypass, true)
+  assert.equal(narrowed.sandbox.enabled, true)
+  assert.equal(narrowed.sandbox.allowBypass, false)
+
+  // Omitting allowBypass in the project keeps the device value.
+  fs.writeFileSync(
+    path.join(project, ".opencode", "sandbox.json"),
+    JSON.stringify({ sandbox: { enabled: false } }),
+  )
+  const deviceBypass = loadSandboxConfig({
+    directory: project,
+    env: { ...process.env, HOME: home },
+  })
+  assert.equal(deviceBypass.sandbox.enabled, true)
+  assert.equal(deviceBypass.sandbox.allowBypass, true)
 
   // A project-level enforce flag does not create a device lock.
   fs.rmSync(path.join(home, ".config", "opencode", "sandbox.json"))
@@ -210,6 +223,187 @@ test("OPENCODE_SANDBOX_ENFORCE can lock or unlock the device policy", (t) => {
   })
   assert.equal(unlocked.enforced, false)
   assert.equal(unlocked.sandbox.enabled, false)
+})
+
+test("under device enforcement, project config can only make the sandbox more restrictive", (t) => {
+  const root = tempDir(t)
+  const home = path.join(root, "home")
+  const project = path.join(root, "project")
+  fs.mkdirSync(path.join(home, ".config", "opencode"), { recursive: true })
+  fs.mkdirSync(path.join(project, ".opencode"), { recursive: true })
+
+  fs.writeFileSync(
+    path.join(home, ".config", "opencode", "sandbox.json"),
+    JSON.stringify({
+      sandbox: {
+        enabled: true,
+        enforce: true,
+        allowBypass: false,
+        addCurrentWorkingDirectory: true,
+        allowDevToolAccess: true,
+        allowTempStorage: true,
+        sandboxMcpServers: true,
+        sandboxLspServers: true,
+        sandboxExtensions: true,
+        secretEnvVars: ["DEVICE_SECRET"],
+        env: { DEVICE_ENV: "1" },
+        userPolicy: {
+          filesystem: {
+            readwritePaths: ["/device/rw"],
+            readonlyPaths: ["/device/ro"],
+            deniedPaths: ["/device/denied"],
+            platforms: {
+              linux: {
+                readwritePaths: ["/device/linux-rw"],
+                readonlyPaths: ["/device/linux-ro"],
+                deniedPaths: ["/device/linux-denied"],
+              },
+            },
+          },
+          network: {
+            allowOutbound: true,
+            allowLocalNetwork: true,
+            allowedHosts: ["allowed.example.com", "*.allowed.example.com"],
+            blockedHosts: ["blocked.example.com"],
+            extraCaCertificates: ["/device-ca.pem"],
+            proxy: { url: "http://device-proxy:8080" },
+          },
+          seatbelt: {
+            keychainAccess: false,
+            extraMachLookups: ["com.device.one", "com.shared"],
+          },
+        },
+      },
+    }),
+  )
+
+  fs.writeFileSync(
+    path.join(project, ".opencode", "sandbox.json"),
+    JSON.stringify({
+      sandbox: {
+        enabled: false,
+        enforce: false,
+        allowBypass: true,
+        addCurrentWorkingDirectory: false,
+        allowDevToolAccess: false,
+        allowTempStorage: false,
+        sandboxMcpServers: false,
+        sandboxLspServers: false,
+        sandboxExtensions: false,
+        secretEnvVars: ["PROJECT_SECRET"],
+        env: { PROJECT_ENV: "1" },
+        containment: "lxc",
+        userPolicy: {
+          filesystem: {
+            readwritePaths: ["/project/rw"],
+            readonlyPaths: ["/project/ro"],
+            enumeratePaths: ["/project/enum"],
+            deniedPaths: ["/project/denied"],
+            platforms: {
+              linux: {
+                readwritePaths: ["/project/linux-rw"],
+                readonlyPaths: ["/project/linux-ro"],
+                deniedPaths: ["/project/linux-denied"],
+              },
+            },
+          },
+          network: {
+            allowOutbound: false,
+            allowLocalNetwork: false,
+            allowedHosts: ["allowed.example.com"],
+            blockedHosts: ["project-blocked.example.com"],
+            extraCaCertificates: ["/project-ca.pem"],
+            proxy: { url: "http://project-proxy:9999" },
+          },
+          seatbelt: {
+            keychainAccess: true,
+            extraMachLookups: ["com.shared", "com.project.two"],
+          },
+        },
+      },
+    }),
+  )
+
+  const result = loadSandboxConfig({
+    directory: project,
+    env: { ...process.env, HOME: home },
+  })
+  const sandbox = result.sandbox
+  assert.equal(result.enforced, true)
+  assert.equal(sandbox.enabled, true)
+  assert.equal(sandbox.enforce, true)
+  assert.equal(sandbox.allowBypass, false)
+
+  // Project may tighten permissive booleans, but cannot loosen them.
+  assert.equal(sandbox.addCurrentWorkingDirectory, false)
+  assert.equal(sandbox.allowDevToolAccess, false)
+  assert.equal(sandbox.allowTempStorage, false)
+
+  // Project cannot turn off sandboxing of MCP/LSP/extensions.
+  assert.equal(sandbox.sandboxMcpServers, true)
+  assert.equal(sandbox.sandboxLspServers, true)
+  assert.equal(sandbox.sandboxExtensions, true)
+
+  // Project grants are dropped; denied paths are unioned.
+  assert.deepEqual(sandbox.userPolicy.filesystem.readwritePaths, ["/device/rw"])
+  assert.deepEqual(sandbox.userPolicy.filesystem.readonlyPaths, ["/device/ro"])
+  assert.deepEqual(sandbox.userPolicy.filesystem.deniedPaths, ["/device/denied", "/project/denied"])
+  assert.deepEqual(sandbox.userPolicy.filesystem.enumeratePaths, [])
+  assert.deepEqual(sandbox.userPolicy.filesystem.platforms.linux.readwritePaths, ["/device/linux-rw"])
+  assert.deepEqual(sandbox.userPolicy.filesystem.platforms.linux.readonlyPaths, ["/device/linux-ro"])
+  assert.deepEqual(sandbox.userPolicy.filesystem.platforms.linux.deniedPaths, [
+    "/device/linux-denied",
+    "/project/linux-denied",
+  ])
+
+  // Project may narrow network and add blocks, but not widen allowlist,
+  // add trusted CAs, or replace the upstream proxy.
+  assert.equal(sandbox.userPolicy.network.allowOutbound, false)
+  assert.equal(sandbox.userPolicy.network.allowLocalNetwork, false)
+  assert.deepEqual(sandbox.userPolicy.network.allowedHosts, ["allowed.example.com"])
+  assert.deepEqual(sandbox.userPolicy.network.blockedHosts, [
+    "blocked.example.com",
+    "project-blocked.example.com",
+  ])
+  assert.deepEqual(sandbox.userPolicy.network.extraCaCertificates, ["/device-ca.pem"])
+  assert.equal(sandbox.userPolicy.network.proxy.url, "http://device-proxy:8080")
+
+  // Seatbelt capabilities can only narrow.
+  assert.equal(sandbox.userPolicy.seatbelt.keychainAccess, false)
+  assert.deepEqual(sandbox.userPolicy.seatbelt.extraMachLookups, ["com.shared"])
+
+  // secretEnvVars unions; env and containment cannot be changed by a project.
+  assert.deepEqual(sandbox.secretEnvVars, ["DEVICE_SECRET", "PROJECT_SECRET"])
+  assert.deepEqual(sandbox.env, { DEVICE_ENV: "1" })
+  assert.equal(sandbox.containment, "process")
+
+  assert.ok(result.ignored.includes("enabled"))
+  assert.ok(result.ignored.includes("allowBypass"))
+  assert.ok(result.ignored.includes("sandboxMcpServers"))
+  assert.ok(result.ignored.includes("userPolicy.filesystem.readwritePaths"))
+  assert.ok(result.ignored.includes("userPolicy.filesystem.platforms.linux.readonlyPaths"))
+  assert.ok(result.ignored.includes("userPolicy.network.extraCaCertificates"))
+  assert.ok(result.ignored.includes("userPolicy.network.proxy"))
+  assert.ok(result.ignored.includes("env"))
+  assert.ok(result.ignored.includes("containment"))
+})
+
+test("composeRestrictiveConfig lets a project narrow an empty allowlist and add denials", () => {
+  const { sandbox, ignored } = composeRestrictiveConfig(
+    { enforce: true, userPolicy: { network: { allowedHosts: [] } } },
+    {
+      userPolicy: {
+        network: { allowedHosts: ["example.com"] },
+        filesystem: { deniedPaths: ["/secret"], readwritePaths: ["/widened"] },
+      },
+    },
+  )
+  assert.equal(sandbox.enabled, true)
+  assert.equal(sandbox.enforce, true)
+  assert.deepEqual(sandbox.userPolicy.network.allowedHosts, ["example.com"])
+  assert.deepEqual(sandbox.userPolicy.filesystem.deniedPaths, ["/secret"])
+  assert.deepEqual(sandbox.userPolicy.filesystem.readwritePaths, [])
+  assert.ok(ignored.includes("userPolicy.filesystem.readwritePaths"))
 })
 
 test("loadSandboxConfig merges global, project, plugin options and env toggles", (t) => {

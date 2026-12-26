@@ -48,8 +48,19 @@ function loadFromFlags(flags) {
     const parsed = JSON.parse(fs.readFileSync(file, "utf8"))
     options = parsed.sandbox ?? parsed
   }
-  const { sandbox, sources } = loadSandboxConfig({ options, directory: cwd, env: process.env })
-  return { cwd, sandbox, sources }
+  const { sandbox, sources, ignored } = loadSandboxConfig({ options, directory: cwd, env: process.env })
+  return { cwd, sandbox, sources, ignored }
+}
+
+function withIgnoredNotes(policy, ignored) {
+  if (!Array.isArray(ignored) || ignored.length === 0) return policy
+  return {
+    ...policy,
+    notes: [
+      ...(policy.notes ?? []),
+      ...ignored.map((field) => `project setting ignored (would loosen enforced sandbox): ${field}`),
+    ],
+  }
 }
 
 const { positional, flags } = parseArgs(process.argv.slice(2))
@@ -57,26 +68,32 @@ const subcommand = positional[0] || "status"
 
 try {
   if (subcommand === "status") {
-    const { cwd, sandbox, sources } = loadFromFlags(flags)
+    const { cwd, sandbox, sources, ignored } = loadFromFlags(flags)
     if (flags.json) {
-      console.log(JSON.stringify({ cwd, enabled: sandbox.enabled, sources }, null, 2))
+      console.log(JSON.stringify({ cwd, enabled: sandbox.enabled, sources, ignored }, null, 2))
     } else {
       console.log(`Sandbox: ${sandbox.enabled ? "enabled" : "disabled"}`)
       console.log(`Working directory: ${cwd}`)
       console.log(`Config sources: ${sources.length ? sources.join(", ") : "(defaults only)"}`)
       if (sandbox.enabled) {
-        const policy = resolveEffectivePolicy({ sandbox, cwd, env: process.env, platform: process.platform, prepare: false })
+        const policy = withIgnoredNotes(
+          resolveEffectivePolicy({ sandbox, cwd, env: process.env, platform: process.platform, prepare: false }),
+          ignored,
+        )
         console.log("")
         console.log(formatPolicyReport(policy))
       }
     }
   } else if (subcommand === "policy") {
-    const { cwd, sandbox, sources } = loadFromFlags(flags)
+    const { cwd, sandbox, sources, ignored } = loadFromFlags(flags)
     if (!sandbox.enabled) {
       console.error("Sandbox is disabled. Set sandbox.enabled=true to inspect its policy.")
       process.exitCode = 1
     } else {
-      const policy = resolveEffectivePolicy({ sandbox, cwd, env: process.env, platform: process.platform, prepare: false })
+      const policy = withIgnoredNotes(
+        resolveEffectivePolicy({ sandbox, cwd, env: process.env, platform: process.platform, prepare: false }),
+        ignored,
+      )
       if (flags.json) console.log(JSON.stringify({ ...policy, sources }, null, 2))
       else console.log(formatPolicyReport(policy))
     }

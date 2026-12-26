@@ -256,7 +256,228 @@ function pickSandboxOptions(options) {
   if (isPlainObject(options.sandbox)) return options.sandbox
   const copy = { ...options }
   delete copy.configFile
+  delete copy.nodePath
   return copy
+}
+
+function hasPath(obj, keys) {
+  let current = obj
+  for (const key of keys) {
+    if (!isPlainObject(current) || !Object.prototype.hasOwnProperty.call(current, key)) return false
+    current = current[key]
+  }
+  return true
+}
+
+function getPath(obj, keys) {
+  let current = obj
+  for (const key of keys) {
+    if (current === null || current === undefined) return undefined
+    current = current[key]
+  }
+  return current
+}
+
+function setPath(obj, keys, value) {
+  let current = obj
+  for (let i = 0; i < keys.length - 1; i++) {
+    if (!isPlainObject(current[keys[i]])) current[keys[i]] = {}
+    current = current[keys[i]]
+  }
+  current[keys[keys.length - 1]] = value
+}
+
+function unionArrays(base, extra) {
+  const out = [...(Array.isArray(base) ? base : [])]
+  for (const item of Array.isArray(extra) ? extra : []) {
+    if (!out.includes(item)) out.push(item)
+  }
+  return out
+}
+
+function intersectArrays(base, allowed) {
+  const allowedSet = new Set(Array.isArray(allowed) ? allowed : [])
+  return (Array.isArray(base) ? base : []).filter((item) => allowedSet.has(item))
+}
+
+/**
+ * Compose an untrusted (project-level) sandbox config on top of a trusted
+ * device-level config so that the project can only add restrictions.
+ *
+ * Rules:
+ *   - enabled/enforce stay true
+ *   - "true is less restrictive" booleans (allowBypass, addCurrentWorkingDirectory,
+ *     allowDevToolAccess, allowTempStorage, auth.*, network.allowOutbound,
+ *     network.allowLocalNetwork, seatbelt.keychainAccess) are AND-ed
+ *   - "true is more restrictive" booleans (sandboxMcpServers, sandboxLspServers,
+ *     sandboxExtensions) are OR-ed
+ *   - deniedPaths and blockedHosts are unioned
+ *   - allowedHosts may narrow an empty/existing allowlist but never widen it
+ *   - project path grants (readwrite/readonly/enumeratePaths), extra CA certs,
+ *     upstream proxy, env, credentials, capabilities, and non-restrictive
+ *     containment changes are ignored
+ *   - secretEnvVars are unioned (removing more variables is more restrictive)
+ *
+ * @returns {{ sandbox: object, ignored: string[] }}
+ */
+export function composeRestrictiveConfig(baseRaw = {}, overlayRaw = {}) {
+  const base = normalizeSandboxConfig(baseRaw)
+  const overlay = isPlainObject(overlayRaw) ? overlayRaw : {}
+  const result = structuredClone(base)
+  const ignored = []
+
+  result.enabled = true
+  result.enforce = true
+  if (hasPath(overlay, ["enabled"]) && getPath(overlay, ["enabled"]) === false) ignored.push("enabled")
+
+  // Booleans where true is less restrictive: false from either source wins.
+  const lessRestrictiveTrue = [
+    ["allowBypass"],
+    ["addCurrentWorkingDirectory"],
+    ["allowDevToolAccess"],
+    ["allowTempStorage"],
+    ["computerUseBypass"],
+    ["auth", "git"],
+    ["auth", "gh"],
+    ["userPolicy", "network", "allowOutbound"],
+    ["userPolicy", "network", "allowLocalNetwork"],
+    ["userPolicy", "seatbelt", "keychainAccess"],
+  ]
+  for (const keys of lessRestrictiveTrue) {
+    if (!hasPath(overlay, keys)) continue
+    const overlayValue = getPath(overlay, keys)
+    if (typeof overlayValue !== "boolean") continue
+    const baseValue = getPath(result, keys) === true
+    const value = baseValue && overlayValue
+    if (baseValue === false && overlayValue === true) ignored.push(keys.join("."))
+    setPath(result, keys, value)
+  }
+
+  // Booleans where true is more restrictive: true from either source wins.
+  const moreRestrictiveTrue = [
+    ["sandboxMcpServers"],
+    ["sandboxLspServers"],
+    ["sandboxExtensions"],
+  ]
+  for (const keys of moreRestrictiveTrue) {
+    if (!hasPath(overlay, keys)) continue
+    const overlayValue = getPath(overlay, keys)
+    if (typeof overlayValue !== "boolean") continue
+    const baseValue = getPath(result, keys) === true
+    const value = baseValue || overlayValue
+    if (baseValue === true && overlayValue === false) ignored.push(keys.join("."))
+    setPath(result, keys, value)
+  }
+
+  // Arrays removed from the child environment: more names is more restrictive.
+  if (hasPath(overlay, ["secretEnvVars"]) && Array.isArray(getPath(overlay, ["secretEnvVars"]))) {
+    setPath(result, ["secretEnvVars"], unionArrays(getPath(result, ["secretEnvVars"]), getPath(overlay, ["secretEnvVars"])))
+  }
+
+  // Filesystem lists.
+  const filesystemKeys = ["userPolicy", "filesystem"]
+  for (const key of ["readwritePaths", "readonlyPaths", "enumeratePaths"]) {
+    const keys = [...filesystemKeys, key]
+    const overlayValue = getPath(overlay, keys)
+    if (hasPath(overlay, keys) && Array.isArray(overlayValue) && overlayValue.length > 0) ignored.push(keys.join("."))
+  }
+  if (hasPath(overlay, [...filesystemKeys, "deniedPaths"])) {
+    const overlayValue = getPath(overlay, [...filesystemKeys, "deniedPaths"])
+    if (Array.isArray(overlayValue)) {
+      setPath(
+        result,
+        [...filesystemKeys, "deniedPaths"],
+        unionArrays(getPath(result, [...filesystemKeys, "deniedPaths"]), overlayValue),
+      )
+    }
+  }
+  const platforms = getPath(overlay, [...filesystemKeys, "platforms"])
+  if (isPlainObject(platforms)) {
+    for (const platform of ["windows", "linux", "macos"]) {
+      const branch = platforms[platform]
+      if (!isPlainObject(branch)) continue
+      for (const key of ["readwritePaths", "readonlyPaths", "enumeratePaths"]) {
+        if (Array.isArray(branch[key]) && branch[key].length > 0) {
+          ignored.push(["userPolicy", "filesystem", "platforms", platform, key].join("."))
+        }
+      }
+      if (Array.isArray(branch.deniedPaths)) {
+        const keys = [...filesystemKeys, "platforms", platform, "deniedPaths"]
+        setPath(result, keys, unionArrays(getPath(result, keys), branch.deniedPaths))
+      }
+    }
+  }
+
+  // Network lists and proxy.
+  const allowedHostsKeys = ["userPolicy", "network", "allowedHosts"]
+  if (hasPath(overlay, allowedHostsKeys)) {
+    const overlayValue = getPath(overlay, allowedHostsKeys)
+    const baseValue = getPath(result, allowedHostsKeys)
+    if (Array.isArray(overlayValue)) {
+      if (baseValue.length === 0) {
+        if (overlayValue.length > 0) setPath(result, allowedHostsKeys, overlayValue.slice())
+      } else if (overlayValue.length === 0) {
+        ignored.push(allowedHostsKeys.join("."))
+      } else {
+        const baseSet = new Set(baseValue)
+        if (overlayValue.every((host) => baseSet.has(host))) {
+          setPath(result, allowedHostsKeys, overlayValue.slice())
+        } else {
+          ignored.push(allowedHostsKeys.join("."))
+        }
+      }
+    }
+  }
+  const blockedHostsKeys = ["userPolicy", "network", "blockedHosts"]
+  if (hasPath(overlay, blockedHostsKeys)) {
+    const overlayValue = getPath(overlay, blockedHostsKeys)
+    if (Array.isArray(overlayValue)) {
+      setPath(result, blockedHostsKeys, unionArrays(getPath(result, blockedHostsKeys), overlayValue))
+    }
+  }
+  const extraCaKeys = ["userPolicy", "network", "extraCaCertificates"]
+  if (hasPath(overlay, extraCaKeys)) {
+    const overlayValue = getPath(overlay, extraCaKeys)
+    if (Array.isArray(overlayValue) && overlayValue.length > 0) ignored.push(extraCaKeys.join("."))
+  }
+  const proxyKeys = ["userPolicy", "network", "proxy"]
+  if (hasPath(overlay, proxyKeys)) {
+    const overlayValue = getPath(overlay, proxyKeys)
+    if (isPlainObject(overlayValue) && (overlayValue.url !== undefined || overlayValue.username !== undefined || overlayValue.password !== undefined)) {
+      ignored.push(proxyKeys.join("."))
+    }
+  }
+
+  // Capability-like lists: project can only narrow the device grant.
+  for (const keys of [
+    ["userPolicy", "capabilities"],
+    ["userPolicy", "seatbelt", "extraMachLookups"],
+    ["userPolicy", "seatbelt", "extraMachRegisters"],
+  ]) {
+    if (!hasPath(overlay, keys)) continue
+    const overlayValue = getPath(overlay, keys)
+    if (!Array.isArray(overlayValue)) continue
+    const baseValue = getPath(result, keys)
+    const narrowed = intersectArrays(baseValue, overlayValue)
+    if (overlayValue.some((item) => !baseValue.includes(item))) ignored.push(keys.join("."))
+    setPath(result, keys, narrowed)
+  }
+
+  // env additions, credentials, and containment changes are not restrictions.
+  if (isPlainObject(getPath(overlay, ["env"])) && Object.keys(getPath(overlay, ["env"])).length > 0) {
+    ignored.push("env")
+  }
+  if (
+    isPlainObject(getPath(overlay, ["credentials", "envVars"])) &&
+    Object.keys(getPath(overlay, ["credentials", "envVars"])).length > 0
+  ) {
+    ignored.push("credentials.envVars")
+  }
+  if (hasPath(overlay, ["containment"]) && getPath(overlay, ["containment"]) !== result.containment) {
+    ignored.push("containment")
+  }
+
+  return { sandbox: result, ignored }
 }
 
 export function configFileCandidates({ directory, env = process.env }) {
@@ -295,8 +516,9 @@ function parseEnvToggle(value) {
  */
 export function loadSandboxConfig({ options, directory, env = process.env } = {}) {
   const sources = []
-  let merged = {}
+  let orderedMerged = {}
   let deviceConfig = {}
+  let projectConfig = {}
 
   const unwrap = (parsed) =>
     isPlainObject(parsed) && isPlainObject(parsed.sandbox) ? parsed.sandbox : parsed
@@ -304,45 +526,59 @@ export function loadSandboxConfig({ options, directory, env = process.env } = {}
   const candidates = configFileCandidates({ directory, env })
   const globalFile = candidates[0]
   const explicitFile = env.OPENCODE_SANDBOX_CONFIG ? path.resolve(env.OPENCODE_SANDBOX_CONFIG) : undefined
+  const isDeviceFile = (file) => file === globalFile || Boolean(explicitFile && path.resolve(file) === explicitFile)
 
   for (const file of candidates) {
     const parsed = readJsonFile(file)
     if (parsed === undefined) continue
     const value = unwrap(parsed)
-    merged = deepMerge(merged, value)
-    if (file === globalFile || (explicitFile && path.resolve(file) === explicitFile)) {
-      deviceConfig = deepMerge(deviceConfig, value)
-    }
+    orderedMerged = deepMerge(orderedMerged, value)
+    if (isDeviceFile(file)) deviceConfig = deepMerge(deviceConfig, value)
+    else projectConfig = deepMerge(projectConfig, value)
     sources.push(file)
   }
 
   const optionConfig = pickSandboxOptions(options)
   if (optionConfig && Object.keys(optionConfig).length > 0) {
-    merged = deepMerge(merged, unwrap(optionConfig))
+    const value = unwrap(optionConfig)
+    orderedMerged = deepMerge(orderedMerged, value)
+    projectConfig = deepMerge(projectConfig, value)
     sources.push("plugin options")
-  }
-
-  const envToggle = parseEnvToggle(env.OPENCODE_SANDBOX_ENABLED ?? env.OPENCODE_SANDBOX)
-  if (envToggle !== undefined) {
-    merged = deepMerge(merged, { enabled: envToggle })
-    sources.push("environment")
-  }
-  if (parseEnvToggle(env.OPENCODE_SANDBOX_DISABLE) === true) {
-    merged = deepMerge(merged, { enabled: false })
-    sources.push("environment")
   }
 
   const envEnforce = parseEnvToggle(env.OPENCODE_SANDBOX_ENFORCE)
   const enforced = envEnforce !== undefined ? envEnforce : deviceConfig.enforce === true
+  if (envEnforce !== undefined) sources.push("environment (enforce)")
+
+  let merged
+  let ignored = []
+  if (enforced) {
+    // Device/global policy is the baseline. Project files and plugin options
+    // may only narrow it, never loosen it.
+    const composed = composeRestrictiveConfig(deviceConfig, projectConfig)
+    merged = composed.sandbox
+    ignored = composed.ignored
+  } else {
+    merged = orderedMerged
+    const envToggle = parseEnvToggle(env.OPENCODE_SANDBOX_ENABLED ?? env.OPENCODE_SANDBOX)
+    if (envToggle !== undefined) {
+      merged = deepMerge(merged, { enabled: envToggle })
+      sources.push("environment")
+    }
+    if (parseEnvToggle(env.OPENCODE_SANDBOX_DISABLE) === true) {
+      merged = deepMerge(merged, { enabled: false })
+      sources.push("environment")
+    }
+  }
+
   merged.enforce = enforced
   if (enforced) {
     // A device/global lock wins over project settings and environment toggles.
     merged.enabled = true
-    merged.allowBypass = deviceConfig.allowBypass === true
   }
 
   const sandbox = normalizeSandboxConfig(merged)
-  return { sandbox, sources, enforced }
+  return { sandbox, sources, enforced, ignored }
 }
 
 /**
