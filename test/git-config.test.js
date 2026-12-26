@@ -87,7 +87,11 @@ test("readHostGitConfigValue reads global and repo-local host config", (t) => {
   fs.mkdirSync(home, { recursive: true })
   fs.mkdirSync(repo, { recursive: true })
   fs.writeFileSync(path.join(home, ".gitconfig"), "[user]\n\tname = Global User\n\temail = global@example.com\n")
+  // Ignore any GIT_CONFIG_* values injected by a sandboxed test runner.
   const env = { ...process.env, HOME: home }
+  for (const key of Object.keys(env)) {
+    if (key.startsWith("GIT_CONFIG_")) delete env[key]
+  }
   execFileSync("git", ["init", "-q"], { cwd: repo, env })
   assert.equal(readHostGitConfigValue({ cwd: repo, env, key: "user.name" }), "Global User")
   assert.equal(readHostGitConfigValue({ cwd: repo, env, key: "user.email" }), "global@example.com")

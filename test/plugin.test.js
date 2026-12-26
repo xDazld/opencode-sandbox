@@ -21,6 +21,7 @@ function makeFakeContext(directory, options) {
   const hooks = {}
   const shellHooks = {}
   const toolHooks = {}
+  const sessionHooks = {}
   const mcpTransforms = []
   const toolTransforms = []
   const mcpServers = new Map()
@@ -29,6 +30,12 @@ function makeFakeContext(directory, options) {
   const ctx = {
     location: { directory },
     options,
+    session: {
+      hook: async (name, callback) => {
+        sessionHooks[name] = callback
+        return { dispose() {} }
+      },
+    },
     shell: {
       hook: async (name, callback) => {
         shellHooks[name] = callback
@@ -70,7 +77,7 @@ function makeFakeContext(directory, options) {
     remove() {},
     namespace() {},
   }
-  return { ctx, shellHooks, toolHooks, mcpTransforms, toolTransforms, mcpServers, mcpEditor, toolEditor, registeredTools, hooks }
+  return { ctx, shellHooks, toolHooks, sessionHooks, mcpTransforms, toolTransforms, mcpServers, mcpEditor, toolEditor, registeredTools, hooks }
 }
 
 function tempDir(t) {
@@ -86,6 +93,8 @@ test("plugin registers shell, tool, MCP and inspection hooks", async (t) => {
   assert.equal(typeof cleanup, "function")
   assert.ok(fake.shellHooks["create.before"])
   assert.ok(fake.toolHooks["execute.before"])
+  assert.ok(fake.toolHooks["execute.after"])
+  assert.ok(fake.sessionHooks.context)
   assert.equal(fake.mcpTransforms.length, 1)
   assert.equal(fake.toolTransforms.length, 1)
   await cleanup()
@@ -173,6 +182,75 @@ test("allowBypass marker only bypasses when allowBypass is enabled", async (t) =
   assert.equal(event.shell, "/bin/bash")
   assert.equal(event.command, "echo hi")
   assert.equal(event.env.OPENCODE_SANDBOX_POLICY, undefined)
+})
+
+test("session context hook adds the sandbox reminder once while sandboxing is enabled", async (t) => {
+  const dir = tempDir(t)
+  const enabled = makeFakeContext(dir, { sandbox: { enabled: true } })
+  await plugin.setup(enabled.ctx)
+  const event = { system: [] }
+  await enabled.sessionHooks.context(event)
+  assert.equal(event.system.length, 1)
+  assert.match(event.system[0].text, /opencode-sandbox: sandbox-active/)
+  assert.match(event.system[0].text, /<sandbox is active>/)
+  await enabled.sessionHooks.context(event)
+  assert.equal(event.system.length, 1)
+
+  const disabled = makeFakeContext(dir, { sandbox: { enabled: false } })
+  await plugin.setup(disabled.ctx)
+  const disabledEvent = { system: [] }
+  await disabled.sessionHooks.context(disabledEvent)
+  assert.equal(disabledEvent.system.length, 0)
+})
+
+test("execute.after hook appends the sandbox reminder to failed shell commands and errors", async (t) => {
+  const dir = tempDir(t)
+  const fake = makeFakeContext(dir, { sandbox: { enabled: true } })
+  await plugin.setup(fake.ctx)
+
+  const failed = {
+    tool: "shell",
+    status: "completed",
+    input: { command: "cat /secret" },
+    result: { content: "cat: /secret: Permission denied", metadata: { exitCode: 1 } },
+  }
+  await fake.toolHooks["execute.after"](failed)
+  assert.match(failed.result.content, /this failure may be caused by the active sandbox policy/)
+  assert.match(failed.result.content, /<sandbox is active>/)
+  // Not appended twice
+  const once = failed.result.content
+  await fake.toolHooks["execute.after"](failed)
+  assert.equal(failed.result.content, once)
+
+  const succeeded = {
+    tool: "shell",
+    status: "completed",
+    input: { command: "echo ok" },
+    result: { content: "ok", metadata: { exitCode: 0 } },
+  }
+  await fake.toolHooks["execute.after"](succeeded)
+  assert.equal(succeeded.result.content, "ok")
+
+  const errorEvent = {
+    tool: "shell",
+    status: "error",
+    input: { command: "echo hi" },
+    error: { message: "boom" },
+  }
+  await fake.toolHooks["execute.after"](errorEvent)
+  assert.match(errorEvent.error.message, /boom/)
+  assert.match(errorEvent.error.message, /<sandbox is active>/)
+
+  const disabled = makeFakeContext(dir, { sandbox: { enabled: false } })
+  await plugin.setup(disabled.ctx)
+  const untouched = {
+    tool: "shell",
+    status: "completed",
+    input: { command: "false" },
+    result: { content: "failed", metadata: { exitCode: 1 } },
+  }
+  await disabled.toolHooks["execute.after"](untouched)
+  assert.equal(untouched.result.content, "failed")
 })
 
 test("tool hook enforces filesystem policy for built-in file tools", async (t) => {

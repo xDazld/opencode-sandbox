@@ -10,6 +10,7 @@ import path from "node:path"
 import os from "node:os"
 import { fileURLToPath } from "node:url"
 import { LINUX_SYSTEM_READONLY_PATHS, platformKey } from "./policy.js"
+import { blockedCommandReminder } from "./reminders.js"
 
 function normalizeForCompare(p, platform) {
   const normalized = path.normalize(path.resolve(p))
@@ -208,7 +209,8 @@ export function enforceToolPaths(policy, tool, input, { cwd, platform = process.
     if (!result.allowed) {
       throw new Error(
         `opencode-sandbox: ${tool} ${entry.access} of "${entry.path}" is blocked by the sandbox policy: ${result.reason}. ` +
-          "Grant access with sandbox.userPolicy.filesystem.readwritePaths or readonlyPaths.",
+          "Grant access with sandbox.userPolicy.filesystem.readwritePaths or readonlyPaths. " +
+          blockedCommandReminder(),
       )
     }
   }

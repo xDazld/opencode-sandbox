@@ -12,6 +12,13 @@ import { getPlatformSupport } from "@microsoft/mxc-sdk"
 import { loadSandboxConfig } from "./config.js"
 import { formatPolicyReport, resolveEffectivePolicy } from "./policy.js"
 import { enforceToolPaths } from "./path-policy.js"
+import {
+  SANDBOX_SYSTEM_MARKER,
+  appendToolResultReminder,
+  buildFailureReminder,
+  buildSystemReminder,
+  shouldAppendFailureReminder,
+} from "./reminders.js"
 
 const RUNNER_PATH = fileURLToPath(new URL("./runner.js", import.meta.url))
 const DEBUG = process.env.OPENCODE_SANDBOX_DEBUG === "1"
@@ -137,6 +144,54 @@ export default Plugin.define({
     })
 
     // ------------------------------------------------------------------
+    // Model-facing sandbox reminders (equivalent of Copilot's
+    // "<sandbox is active>" guidance in the prompt and on failures)
+    // ------------------------------------------------------------------
+    let contextRegistration
+    try {
+      contextRegistration = await ctx.session.hook("context", async (event) => {
+        try {
+          const { sandbox, policy } = policyFor(ctx.location.directory, process.env, { prepare: false })
+          if (!sandbox.enabled || !policy) return
+          if (!Array.isArray(event.system)) return
+          if (
+            event.system.some(
+              (part) =>
+                part &&
+                part.type === "text" &&
+                typeof part.text === "string" &&
+                part.text.includes(SANDBOX_SYSTEM_MARKER),
+            )
+          ) {
+            return
+          }
+          event.system.push({ type: "text", text: buildSystemReminder({ policy }) })
+        } catch {
+          // A malformed sandbox config should not break model requests; the
+          // shell hook reports the error fail-closed when a command runs.
+        }
+      })
+    } catch (error) {
+      console.warn(`opencode-sandbox: could not register sandbox context reminder: ${error?.message || error}`)
+    }
+
+    let afterToolRegistration
+    try {
+      afterToolRegistration = await ctx.tool.hook("execute.after", async (event) => {
+        if (!shouldAppendFailureReminder(event)) return
+        try {
+          const { sandbox, policy } = policyFor(ctx.location.directory, process.env, { prepare: false })
+          if (!sandbox.enabled || !policy) return
+          appendToolResultReminder(event, buildFailureReminder({ policy }))
+        } catch {
+          // Do not mask the original tool failure with a config error.
+        }
+      })
+    } catch (error) {
+      console.warn(`opencode-sandbox: could not register sandbox failure reminder: ${error?.message || error}`)
+    }
+
+    // ------------------------------------------------------------------
     // Local (stdio) MCP servers
     // ------------------------------------------------------------------
     let mcpRegistration
@@ -219,7 +274,14 @@ export default Plugin.define({
     }
 
     return async () => {
-      for (const registration of [shellRegistration, toolHookRegistration, mcpRegistration, toolRegistration]) {
+      for (const registration of [
+        shellRegistration,
+        toolHookRegistration,
+        contextRegistration,
+        afterToolRegistration,
+        mcpRegistration,
+        toolRegistration,
+      ]) {
         if (registration && typeof registration.dispose === "function") {
           try {
             await registration.dispose()

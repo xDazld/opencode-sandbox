@@ -98,7 +98,11 @@ test("enforceToolPaths throws a useful error for violations", (t) => {
   assert.doesNotThrow(() => enforceToolPaths(policy, "write", { filePath: "ok.txt", content: "x" }, opts))
   assert.throws(
     () => enforceToolPaths(policy, "read", { filePath: path.join(work, "secrets", "token.txt") }, opts),
-    /read of ".*secrets\/token\.txt" is blocked by the sandbox policy/,
+    (error) => {
+      assert.match(error.message, /read of ".*secrets\/token\.txt" is blocked by the sandbox policy/)
+      assert.match(error.message, /<sandbox is active and blocked this command/)
+      return true
+    },
   )
   assert.throws(
     () => enforceToolPaths(policy, "write", { filePath: path.join(work, "config", "settings.json") }, opts),

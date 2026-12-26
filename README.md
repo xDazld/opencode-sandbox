@@ -203,6 +203,28 @@ OPENCODE_SANDBOX_BYPASS=1 some-command ...
 
 This runs `some-command ...` unsandboxed only when `sandbox.allowBypass` is `true`. With the default `false`, the marker is passed through to the sandbox and the command stays sandboxed. There is no approval prompt in this implementation; treat `allowBypass: true` as trusting the agent with an unsandboxed escape hatch.
 
+### Model-facing sandbox reminders
+
+Mirroring Copilot's `<sandbox is active>` guidance:
+
+- While sandboxing is enabled, `ctx.session.hook("context")` adds a system reminder to model requests:
+  - sandbox is active and powered by MXC
+  - whether device policy enforcement is locked
+  - what filesystem/network restrictions apply
+  - guidance not to attempt workarounds on permission, read-only filesystem, network, TLS, or connection errors, and to use the `sandbox_policy` tool (the OpenCode equivalent of Copilot's `/sandbox policy`)
+  - the reminder is added once per request and never duplicated.
+- `ctx.tool.hook("execute.after")` appends failure guidance to failed sandboxed shell results (nonzero exit code or denial fingerprints such as `Permission denied`, `Read-only file system`, `CONNECT tunnel failed`, `Could not resolve host`, etc.):
+  ```
+  <sandbox is active> this failure may be caused by the active sandbox policy. Do not attempt workarounds.
+  If you suspect the sandbox blocked this, ask the user to review their sandbox policy. ...
+  Use the sandbox_policy tool to inspect the effective filesystem, network and device-enforcement policy.</sandbox>
+  ```
+- Thrown tool errors (including built-in file-tool path violations) get the same reminder appended, and path-policy denials include the Copilot-style instruction:
+  ```
+  <sandbox is active and blocked this command. Do not attempt workarounds (alternative paths, retries, fallback tools). ...>
+  ```
+- Successful shell commands are left untouched; reminders are not appended twice.
+
 ### Git configuration inside the sandbox
 
 Mirroring Copilot's Git handling (without any additional dependencies):
@@ -304,6 +326,8 @@ Network:
 | LSP / extension sandboxing | ❌ no OpenCode plugin hook (reported) |
 | Built-in file tools follow policy | ✅ best-effort software check |
 | `sandbox_policy` inspection tool | ✅ |
+| Model-facing sandbox system reminder | ✅ `context` hook adds `<sandbox is active>` guidance once per model request |
+| Sandbox failure guidance appended to tool output | ✅ failed shell results, thrown tool errors, and blocked file-tool calls |
 | Per-command bypass | ⚠️ explicit `OPENCODE_SANDBOX_BYPASS=1` marker when `allowBypass: true`; no interactive approval |
 | Git/`gh` credential masking | ❌ dropped together with `node-forge`; settings accepted for compatibility and reported as not enforced |
 | `credentials.envVars` masking | ❌ dropped together with `node-forge`; settings accepted for compatibility and reported as not enforced |
@@ -374,7 +398,7 @@ npm test
 ```
 
 The test suite includes:
-- Unit tests for config merging/validation, path expansion, policy assembly, path enforcement, host-rule evaluation, the local filtering proxy (including host rules, upstream CONNECT chaining, upstream credentials, and CA bundle validation), and Git config isolation/identity restoration.
+- Unit tests for config merging/validation, path expansion, policy assembly, path enforcement, host-rule evaluation, the local filtering proxy (including host rules, upstream CONNECT chaining, upstream credentials, and CA bundle validation), Git config isolation/identity restoration, and model-facing sandbox reminders.
 - Real end-to-end tests that invoke the OpenCode plugin hook and then run commands through the MXC launcher on the host (when MXC is supported), covering filesystem denial, missing denied paths, network denial, host allow/block rules through the proxy, restored Git identity, exec/MCP mode, and timeout reporting.
 
 Manual CLI sanity checks:
