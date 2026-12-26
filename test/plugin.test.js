@@ -1,0 +1,235 @@
+import assert from "node:assert/strict"
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
+import test from "node:test"
+import plugin from "../src/index.js"
+
+function makeFakeContext(directory, options) {
+  const hooks = {}
+  const shellHooks = {}
+  const toolHooks = {}
+  const mcpTransforms = []
+  const toolTransforms = []
+  const mcpServers = new Map()
+  const registeredTools = new Map()
+
+  const ctx = {
+    location: { directory },
+    options,
+    shell: {
+      hook: async (name, callback) => {
+        shellHooks[name] = callback
+        return { dispose() {} }
+      },
+    },
+    tool: {
+      hook: async (name, callback) => {
+        toolHooks[name] = callback
+        return { dispose() {} }
+      },
+      transform: async (callback) => {
+        toolTransforms.push(callback)
+        return { dispose() {} }
+      },
+    },
+    mcp: {
+      transform: async (callback) => {
+        mcpTransforms.push(callback)
+        return { dispose() {} }
+      },
+    },
+  }
+  const mcpEditor = {
+    list: () => [...mcpServers.entries()],
+    get: (name) => mcpServers.get(name),
+    set: (name, config) => mcpServers.set(name, config),
+    update: (name, update) => {
+      const existing = mcpServers.get(name)
+      if (existing) update(existing)
+    },
+    remove: (name) => mcpServers.delete(name),
+  }
+  const toolEditor = {
+    add: (tool) => registeredTools.set(tool.name, tool),
+    list: () => [...registeredTools.values()],
+    get: (name) => registeredTools.get(name),
+    update() {},
+    remove() {},
+    namespace() {},
+  }
+  return { ctx, shellHooks, toolHooks, mcpTransforms, toolTransforms, mcpServers, mcpEditor, toolEditor, registeredTools, hooks }
+}
+
+function tempDir(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-sandbox-plugin-"))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  return dir
+}
+
+test("plugin registers shell, tool, MCP and inspection hooks", async (t) => {
+  const dir = tempDir(t)
+  const fake = makeFakeContext(dir, { sandbox: { enabled: false } })
+  const cleanup = await plugin.setup(fake.ctx)
+  assert.equal(typeof cleanup, "function")
+  assert.ok(fake.shellHooks["create.before"])
+  assert.ok(fake.toolHooks["execute.before"])
+  assert.equal(fake.mcpTransforms.length, 1)
+  assert.equal(fake.toolTransforms.length, 1)
+  await cleanup()
+})
+
+test("shell hook leaves the event untouched while sandbox is disabled", async (t) => {
+  const dir = tempDir(t)
+  const fake = makeFakeContext(dir, { sandbox: { enabled: false } })
+  await plugin.setup(fake.ctx)
+  const event = {
+    command: "echo hi",
+    cwd: dir,
+    timeout: 5000,
+    shell: "/bin/bash",
+    env: { ...process.env },
+  }
+  const before = { ...event, env: { ...event.env } }
+  await fake.shellHooks["create.before"](event)
+  assert.deepEqual(event, before)
+})
+
+test("shell hook rewrites the executable and passes the resolved policy", async (t) => {
+  const dir = tempDir(t)
+  const fake = makeFakeContext(dir, {
+    sandbox: {
+      enabled: true,
+      userPolicy: {
+        filesystem: { deniedPaths: ["**/.env"] },
+        network: { allowedHosts: ["example.com"] },
+      },
+    },
+  })
+  await plugin.setup(fake.ctx)
+  const event = {
+    command: "echo hi",
+    cwd: dir,
+    timeout: 5000,
+    shell: "/bin/bash",
+    env: { ...process.env },
+  }
+  await fake.shellHooks["create.before"](event)
+  assert.match(event.shell, /src\/runner\.js$/)
+  assert.equal(event.env.OPENCODE_SANDBOX_SHELL, "/bin/bash")
+  assert.equal(event.env.OPENCODE_SANDBOX_CWD, dir)
+  assert.equal(event.env.OPENCODE_SANDBOX_TIMEOUT, "5000")
+  assert.equal(event.env.OPENCODE_SANDBOX_MODE, "shell")
+  const policy = JSON.parse(Buffer.from(event.env.OPENCODE_SANDBOX_POLICY, "base64").toString("utf8"))
+  assert.equal(policy.cwd, dir)
+  assert.ok(policy.filesystem.readwritePaths.includes(dir))
+  assert.deepEqual(policy.network.allowedHosts, ["example.com"])
+  assert.equal(policy.network.useLocalProxy, true)
+  assert.equal(event.command, "echo hi")
+})
+
+test("allowBypass marker only bypasses when allowBypass is enabled", async (t) => {
+  const dir = tempDir(t)
+  const disabled = makeFakeContext(dir, { sandbox: { enabled: true, allowBypass: false } })
+  await plugin.setup(disabled.ctx)
+  let event = { command: "OPENCODE_SANDBOX_BYPASS=1 echo hi", cwd: dir, timeout: 0, shell: "/bin/bash", env: { ...process.env } }
+  await disabled.shellHooks["create.before"](event)
+  assert.match(event.shell, /src\/runner\.js$/)
+  assert.equal(event.command, "OPENCODE_SANDBOX_BYPASS=1 echo hi")
+
+  const enabled = makeFakeContext(dir, { sandbox: { enabled: true, allowBypass: true } })
+  await plugin.setup(enabled.ctx)
+  event = { command: "OPENCODE_SANDBOX_BYPASS=1 echo hi", cwd: dir, timeout: 0, shell: "/bin/bash", env: { ...process.env } }
+  await enabled.shellHooks["create.before"](event)
+  assert.equal(event.shell, "/bin/bash")
+  assert.equal(event.command, "echo hi")
+  assert.equal(event.env.OPENCODE_SANDBOX_POLICY, undefined)
+})
+
+test("tool hook enforces filesystem policy for built-in file tools", async (t) => {
+  const root = tempDir(t)
+  const work = path.join(root, "work")
+  const outside = path.join(root, "outside")
+  fs.mkdirSync(work, { recursive: true })
+  fs.mkdirSync(outside, { recursive: true })
+  fs.writeFileSync(path.join(outside, "secret.txt"), "secret")
+  const fake = makeFakeContext(work, { sandbox: { enabled: true, allowTempStorage: false } })
+  await plugin.setup(fake.ctx)
+  const base = { tool: "read", codemode: false, sessionID: "ses_test", agent: "build", messageID: "msg_test", id: "call_test", input: {} }
+
+  await fake.toolHooks["execute.before"]({ ...base, input: { filePath: path.join(work, "file.txt") } })
+  await assert.rejects(
+    () => fake.toolHooks["execute.before"]({ ...base, input: { filePath: path.join(outside, "secret.txt") } }),
+    /blocked by the sandbox policy/,
+  )
+  await assert.rejects(
+    () => fake.toolHooks["execute.before"]({ ...base, tool: "write", input: { filePath: "/etc/hosts", content: "x" } }),
+    /blocked by the sandbox policy/,
+  )
+  // shell is handled by the shell hook, not the tool hook
+  await fake.toolHooks["execute.before"]({ ...base, tool: "shell", input: { command: "rm -rf /" } })
+})
+
+test("MCP transform wraps local stdio servers and skips remote/disabled ones", async (t) => {
+  const dir = tempDir(t)
+  const fake = makeFakeContext(dir, {
+    nodePath: process.execPath,
+    sandbox: { enabled: true, sandboxMcpServers: true },
+  })
+  const localServer = { type: "local", command: ["npx", "my-mcp"] }
+  const disabledServer = { type: "local", command: ["npx", "off"], disabled: true }
+  const remoteServer = { type: "remote", url: "https://mcp.example.com" }
+  fake.mcpServers.set("local", localServer)
+  fake.mcpServers.set("disabled", disabledServer)
+  fake.mcpServers.set("remote", remoteServer)
+  await plugin.setup(fake.ctx)
+  for (const transform of fake.mcpTransforms) transform(fake.mcpEditor)
+
+  const wrapped = fake.mcpServers.get("local")
+  assert.equal(wrapped.command[0], process.execPath)
+  assert.match(wrapped.command[1], /src\/runner\.js$/)
+  assert.deepEqual(wrapped.command.slice(2), ["npx", "my-mcp"])
+  assert.equal(wrapped.environment.OPENCODE_SANDBOX_MCP_WRAPPED, "1")
+  assert.equal(wrapped.environment.OPENCODE_SANDBOX_MODE, "exec")
+  const policy = JSON.parse(Buffer.from(wrapped.environment.OPENCODE_SANDBOX_POLICY, "base64").toString("utf8"))
+  assert.ok(policy.filesystem.readwritePaths.includes(dir))
+  assert.deepEqual(fake.mcpServers.get("disabled").command, ["npx", "off"])
+  assert.deepEqual(fake.mcpServers.get("remote"), remoteServer)
+
+  // A second transform pass must not double-wrap.
+  const once = wrapped.command.slice()
+  for (const transform of fake.mcpTransforms) transform(fake.mcpEditor)
+  assert.deepEqual(fake.mcpServers.get("local").command, once)
+})
+
+test("MCP transform does nothing when sandboxMcpServers is false", async (t) => {
+  const dir = tempDir(t)
+  const fake = makeFakeContext(dir, {
+    sandbox: { enabled: true, sandboxMcpServers: false },
+  })
+  fake.mcpServers.set("local", { type: "local", command: ["npx", "my-mcp"] })
+  await plugin.setup(fake.ctx)
+  for (const transform of fake.mcpTransforms) transform(fake.mcpEditor)
+  assert.deepEqual(fake.mcpServers.get("local").command, ["npx", "my-mcp"])
+})
+
+test("sandbox_policy inspection tool reports effective policy and disabled state", async (t) => {
+  const dir = tempDir(t)
+  const disabledFake = makeFakeContext(dir, { sandbox: { enabled: false } })
+  await plugin.setup(disabledFake.ctx)
+  for (const transform of disabledFake.toolTransforms) transform(disabledFake.toolEditor)
+  const disabledTool = disabledFake.registeredTools.get("sandbox_policy")
+  assert.ok(disabledTool)
+  assert.match((await disabledTool.execute({}, {})).content, /Sandbox is disabled/)
+
+  const enabledFake = makeFakeContext(dir, {
+    sandbox: { enabled: true, userPolicy: { filesystem: { deniedPaths: ["/etc"] } } },
+  })
+  await plugin.setup(enabledFake.ctx)
+  for (const transform of enabledFake.toolTransforms) transform(enabledFake.toolEditor)
+  const enabledTool = enabledFake.registeredTools.get("sandbox_policy")
+  const result = await enabledTool.execute({}, {})
+  assert.match(result.content, /Sandbox policy \(linux\)/)
+  assert.match(result.content, /\/etc/)
+  assert.match(result.content, /Configuration sources/)
+})

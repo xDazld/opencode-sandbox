@@ -1,0 +1,276 @@
+# opencode-sandbox
+
+GitHub Copilot-style **local sandboxing for OpenCode**, built on the same open-source sandbox engine GitHub Copilot CLI uses:
+
+- **Library:** [`@microsoft/mxc-sdk`](https://www.npmjs.com/package/@microsoft/mxc-sdk) — the Node SDK for Microsoft eXecution Containers (MXC), the policy-driven sandbox behind GitHub Copilot local sandboxing (`https://github.com/microsoft/mxc`).
+- **Backends (provided by MXC):**
+  - Linux: Bubblewrap (`bwrap` 0.5.0+) with a private network namespace, `slirp4netns`, and a loopback filtering proxy.
+  - macOS: Seatbelt (`/usr/bin/sandbox-exec`).
+  - Windows: ProcessContainer / BaseContainer.
+
+This plugin ports Copilot CLI's sandbox policy model and configuration shape to OpenCode's plugin hooks. It reads the same `sandbox` object shape Copilot stores in `settings.json` (wrapped in `{"sandbox": ...}` or bare).
+
+---
+
+## Installation
+
+```bash
+npm install
+```
+
+For a project-local plugin, keep this package in the project and load it from `.opencode/plugins/` (this repository already contains `.opencode/plugins/opencode-sandbox/index.js`, which re-exports `src/index.js`). OpenCode loads files under `.opencode/plugins/` automatically.
+
+To load a published or external copy, add it to `opencode.json(c)`:
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": [
+    {
+      "package": "./opencode-sandbox",
+      "options": {
+        "sandbox": {
+          "enabled": true
+        }
+      }
+    }
+  ]
+}
+```
+
+Plugin options can carry the sandbox config directly (`options.sandbox`), so the same JSON can live in `opencode.json` instead of a config file.
+
+### Requirements
+
+- Node.js 18+ for the sandbox launcher (MXC SDK 0.8.x; the plugin process itself runs in OpenCode's Bun runtime).
+- Linux: `bwrap` 0.5.0 or newer. For network access: `slirp4netns`, `unshare`/`nsenter` (util-linux 2.35+), `ip`, `iptables`/`ip6tables` (nftables backend recommended), `/dev/net/tun`, and unprivileged user/network namespaces.
+- macOS: `/usr/bin/sandbox-exec` (Seatbelt).
+- Windows: a Windows 11 build supported by MXC's ProcessContainer/BaseContainer backend.
+
+If sandboxing is enabled on an unsupported host, commands fail closed with a clear error; they do not silently run unsandboxed.
+
+---
+
+## Configuration
+
+Files are loaded in this order, later sources override earlier ones (objects deep-merge, arrays are replaced):
+
+1. `~/.config/opencode/sandbox.json` (or `$XDG_CONFIG_HOME/opencode/sandbox.json`)
+2. `<project>/.opencode/sandbox.json`
+3. `<project>/sandbox.json`
+4. the file named by `OPENCODE_SANDBOX_CONFIG`
+5. plugin options (`options.sandbox` or the options object itself)
+6. environment overrides:
+   - `OPENCODE_SANDBOX_ENABLED=1|0|true|false` (also `OPENCODE_SANDBOX`)
+   - `OPENCODE_SANDBOX_DISABLE=1`, `OPENCODE_SANDBOX_DEBUG=1`
+   - `OPENCODE_SANDBOX_NODE` to choose the Node executable used for MCP wrapping
+
+A config file can contain the Copilot-style wrapper `{ "sandbox": { ... } }` or the bare sandbox object. See [`.opencode/sandbox.example.json`](.opencode/sandbox.example.json).
+
+### Defaults
+
+Defaults mirror Copilot CLI:
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `false` | Sandboxing is off until explicitly enabled, like Copilot. |
+| `addCurrentWorkingDirectory` | `true` | Grant the command's working directory read/write, plus git repo grants. |
+| `allowDevToolAccess` | `true` | Grant read-only tool/toolchain directories and read/write shared build caches. |
+| `allowTempStorage` | `true` | Grant the system temp directory (`$TMPDIR` or `/tmp`) read/write. |
+| `sandboxMcpServers` | `true` | Run local stdio MCP servers inside the sandbox. Remote MCP servers are never sandboxed. |
+| `sandboxLspServers` | `true` | Accepted for compatibility; OpenCode has no plugin hook for LSP server delivery, so it is reported as not enforced. |
+| `sandboxExtensions` | `true` | Accepted for compatibility; OpenCode has no plugin hook for extension processes, so it is reported as not enforced. |
+| `allowBypass` | `false` | Permit the per-command bypass marker (see below). Copilot's interactive `/sandbox` seeds this to `true` when enabling; this plugin keeps the schema default `false` because its bypass is not approval-gated. |
+| `auth.git` / `auth.gh` | `true` | Accepted for Copilot config compatibility; credential masking is not implemented and is reported as not enforced. |
+| `credentials.envVars` | `{}` | Accepted for Copilot config compatibility; credential masking is not implemented and is reported as not enforced. |
+| `containment` | `"process"` | MXC containment intent/backend (`process`, `bubblewrap`, `seatbelt`, `processcontainer`). |
+| `userPolicy.filesystem.readwritePaths` | `[]` | Extra read/write grants. |
+| `userPolicy.filesystem.readonlyPaths` | `[]` | Extra read-only grants. |
+| `userPolicy.filesystem.deniedPaths` | `[]` | Denied paths; globs such as `**/.env` are expanded from the workspace root. |
+| `userPolicy.filesystem.enumeratePaths` | `[]` | Windows-only enumerate-only paths; ignored elsewhere (noted in the report). |
+| `userPolicy.filesystem.platforms.{linux,macos,windows}` | `{}` | Per-OS `readwritePaths` / `readonlyPaths` / `deniedPaths` / `enumeratePaths` appended to the common lists. |
+| `userPolicy.network.allowOutbound` | `true` | Allow outbound internet and private-network connections. |
+| `userPolicy.network.allowLocalNetwork` | `true` | Allow host-loopback access. |
+| `userPolicy.network.allowedHosts` | `[]` | When non-empty, only these hosts may be reached; supports exact names, `*.example.com` (strict subdomains), IPs, and CIDRs. |
+| `userPolicy.network.blockedHosts` | `[]` | Denied hosts; supports the same forms plus `*`; deny wins over allow. |
+| `userPolicy.network.proxy` | unset | Optional upstream HTTP(S) proxy `{ url, username, password }`. Credentials must not be in `url`. |
+| `userPolicy.network.extraCaCertificates` | `[]` | Absolute paths to public PEM CA certificates trusted by sandboxed tools. |
+| `userPolicy.seatbelt.*` | `keychainAccess: false`, empty lists | Accepted for compatibility; forwarded where MXC/Seatbelt supports them. |
+| `userPolicy.capabilities` | `["packageQuery"]` | Accepted for compatibility (Windows ProcessContainer capabilities). |
+
+Additional plugin-specific options:
+- `env`: extra environment variables injected into every sandboxed command/MCP server.
+- `secretEnvVars`: environment variable names removed from sandboxed children (Copilot's `--secret-env-vars` behavior).
+
+### Path expansion and rules
+
+- Paths accept `~`, `$VAR`, `${VAR}`, `${VAR:-default}`, and `$$` for a literal `$`.
+- Relative paths and denied globs resolve from the workspace root (the directory where OpenCode loaded the plugin).
+- Denied paths fail closed when referenced environment variables are unset or empty.
+- Missing `readwritePaths`/`readonlyPaths` entries are skipped with a note in the policy report. Missing denied paths are created as directories by MXC and blocked, matching Copilot.
+- More specific grants win over broader grants; denied paths win over grants.
+- User-policy entries support the `platforms.linux` / `platforms.macos` / `platforms.windows` branches.
+
+---
+
+## What is sandboxed and how
+
+| OpenCode surface | Mechanism | Notes |
+| --- | --- | --- |
+| Shell tool / `shell` API | `ctx.shell.hook("create.before")` rewrites `event.shell` to `src/runner.js`; the runner launches the real shell through `spawnSandboxFromConfig` from `@microsoft/mxc-sdk` | Preserves command, cwd, timeout, shell type, and environment. Streams stdout/stderr and propagates exit codes. |
+| Built-in file tools (`read`, `write`, `edit`, `patch`, `glob`, `grep`) | `ctx.tool.hook("execute.before")` checks every path the call touches against the same resolved policy | Software-enforced best-effort check, like Copilot's built-in file tools. Symlinks are resolved to their targets. |
+| Local stdio MCP servers | `ctx.mcp.transform` wraps `command` with `node src/runner.js` in `OPENCODE_SANDBOX_MODE=exec` | Controlled by `sandboxMcpServers`. Remote MCP servers are not wrapped. |
+| `sandbox_policy` tool | `ctx.tool.transform` registers a tool that prints the effective policy | Equivalent of `/sandbox policy` / `/sandbox status`. |
+| LSP servers, extension processes | Not available | OpenCode's plugin API exposes no hook for their process launch; the policy report lists this as not enforced. |
+
+### How shell wrapping works
+
+OpenCode's shell service runs the shell with `["-c", command]` (with shell-specific variants). The plugin changes `event.shell` to the launcher and passes the resolved policy through `OPENCODE_SANDBOX_POLICY`. The runner:
+
+1. Rebuilds the original shell invocation with proper quoting.
+2. Builds an MXC `SandboxPolicy` from the resolved filesystem and network policy.
+3. Starts a local filtering proxy when host rules or an upstream proxy are configured; otherwise MXC enforces a direct egress allow/deny policy.
+4. Calls `createConfigFromPolicy` + `spawnSandboxFromConfig(config, { usePty: false })`.
+5. Forwards stdin/stdout/stderr, signals, and the exit code.
+
+### Network model
+
+- `allowOutbound` maps to MXC egress allow/deny.
+- When `allowedHosts` / `blockedHosts` / `proxy` are configured, the runner starts a loopback HTTP(S) proxy (`src/proxy.js`) inside the runner process, passes its URL to MXC (`runtimeConfig.networkProxy`), and sets `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` (and lowercase variants) in the sandboxed environment. MXC then denies direct egress and only exposes the proxy endpoint.
+- HTTPS traffic is tunnelled through the proxy with `CONNECT`; request headers inside the tunnel are not inspected or rewritten.
+- `allowLocalNetwork` controls loopback destinations.
+- Domain rules (`example.com`, `*.example.com`) are evaluated by that proxy. IP/CIDR rules are evaluated against DNS results. `blockedHosts` is checked before DNS and takes precedence.
+- If both outbound and local network are enabled and `allowedHosts` is non-empty, `localhost`, `127.0.0.1`, and `::1` are automatically allowed, matching Copilot.
+- The upstream proxy is used only while `allowOutbound` is on, matching Copilot.
+- `extraCaCertificates` are validated (absolute, readable, CA certificates, no private key), combined with the system CA bundle into a temporary PEM, and exposed via `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, and `GIT_SSL_CAINFO`.
+
+### Automatic filesystem grants (matching Copilot's policy assembly)
+
+When `addCurrentWorkingDirectory` is on:
+- The command's working directory is read/write.
+- Inside a git repository: the repository root is read-only, `.git` is read/write, while `.git/config`, `.git/hooks`, `.git/worktrees`, the configured `core.hooksPath` directory, and `.github/copilot/settings*.json` / `.claude/settings*.json` at the repo root are read-only.
+- Linked worktrees (`.git` file with `gitdir: ...`) are resolved.
+
+When `allowTempStorage` is on:
+- `$TMPDIR` or `/tmp` is read/write.
+
+When `allowDevToolAccess` is on:
+- `getAvailableToolsPolicy(env)` from `@microsoft/mxc-sdk`, plus the user profile application directories (`~/.local/bin`, `~/.local/lib` on macOS/Linux; `%LOCALAPPDATA%\\Programs\\*` on Windows).
+- Copilot's toolchain variables: `PATH`, `PYTHONPATH`, `PYTHONHOME`, `JAVA_HOME`, `GOPATH`, `GOROOT`, `LD_LIBRARY_PATH`, `NODE_PATH`, `PSModulePath`, `VIRTUAL_ENV`, `CONDA_PREFIX`, `DOTNET_ROOT`, `RUSTUP_HOME`, `GIT_*`, `BAZEL*`, `VCPKG_ROOT`, `VCINSTALLDIR`, `VSINSTALLDIR`, etc. (read-only; system-critical directories and filesystem roots excluded).
+- Existing shared build caches are read/write, including Cargo home, pnpm home, Go build cache, ccache/sccache, GitHub CLI cache, Gradle, npm cache, pip/uv/yarn caches, Bun install cache, Playwright/Puppeteer caches, NuGet packages and Go module cache.
+
+With `addCurrentWorkingDirectory: false`, all automatic working-directory and git grants are suppressed.
+
+### Per-command bypass
+
+Copilot's bypass is an interactive approval prompt. OpenCode's shell hook has no session or permission context, so this plugin's bypass is an explicit opt-in marker:
+
+```sh
+OPENCODE_SANDBOX_BYPASS=1 some-command ...
+```
+
+This runs `some-command ...` unsandboxed only when `sandbox.allowBypass` is `true`. With the default `false`, the marker is passed through to the sandbox and the command stays sandboxed. There is no approval prompt in this implementation; treat `allowBypass: true` as trusting the agent with an unsandboxed escape hatch.
+
+### Credentials
+
+Credential masking (`auth.git`, `auth.gh`, and `credentials.envVars`) is **not implemented**. It was intentionally dropped together with the `node-forge` dependency that the TLS-intercepting credential CA required. The settings are accepted for Copilot config compatibility and reported as **not enforced** by the `sandbox_policy` tool and the CLI policy report.
+
+Consequences:
+- Sandboxed commands inherit the host environment unchanged, except for variables listed in `secretEnvVars`, which are removed.
+- No placeholder `GH_TOKEN`, no fake `http.<url>.extraheader`, and no sentinel substitution in HTTPS headers.
+- Upstream proxy credentials (`userPolicy.network.proxy.username` / `password`) still work; `${VAR}` expansion is supported. OS keychain references like `${secret:...}` are rejected with a clear error.
+- Host allow/block rules, upstream HTTP(S) proxy chaining, and `extraCaCertificates` still work through the local filtering proxy.
+
+---
+
+## Inspecting policy
+
+The `sandbox_policy` tool prints the effective policy inside OpenCode. From a terminal:
+
+```bash
+node src/cli.js status
+node src/cli.js policy --cwd /path/to/project --config .opencode/sandbox.json
+node src/cli.js policy --json
+node src/cli.js check ~/.ssh/id_rsa read
+node src/cli.js check /etc/hosts write
+```
+
+Example output:
+
+```
+Sandbox policy (linux)
+Working directory: /home/me/project
+
+Filesystem:
+  Read/write:
+    /home/me/project
+    /tmp
+    ...
+  Read-only:
+    /home/me/project/.git/config
+    /usr/local/bin
+  Denied:
+    /home/me/project/.env
+
+Network:
+  allowOutbound: true
+  allowLocalNetwork: true
+  allowedHosts: example.com, *.github.com
+  blockedHosts: evil.example.com
+  proxy: (none)
+  local filtering proxy: yes
+```
+
+---
+
+## Copilot feature mapping
+
+| Copilot feature | Status in this plugin |
+| --- | --- |
+| Enable/disable sandbox, defaults off | ✅ `sandbox.enabled`, env overrides |
+| Working directory read/write | ✅ |
+| Git repo read-only root + read/write `.git` | ✅ |
+| Git config/hooks/settings lock | ✅ (including `core.hooksPath`) |
+| Temp directory grant / opt-out | ✅ |
+| Dev-tool PATH/toolchain discovery | ✅ (MXC helper + Copilot env var list) |
+| Shared build cache grants | ✅ common caches |
+| User read-write / read-only / denied paths | ✅ |
+| Per-OS path branches | ✅ |
+| Denied globs, fail-closed env expansion | ✅ |
+| Network allow/deny outbound | ✅ MXC egress policy |
+| Host allow/block rules (names, wildcards, IP, CIDR) | ✅ local filtering proxy |
+| Upstream HTTP(S) proxy with credentials | ✅ |
+| Extra CA certificates | ✅ |
+| Local-network toggle | ✅ via proxy; bubblewrap ingress remains private namespace |
+| Local MCP server sandboxing | ✅ `sandboxMcpServers` |
+| LSP / extension sandboxing | ❌ no OpenCode plugin hook (reported) |
+| Built-in file tools follow policy | ✅ best-effort software check |
+| `sandbox_policy` inspection tool | ✅ |
+| Per-command bypass | ⚠️ explicit `OPENCODE_SANDBOX_BYPASS=1` marker when `allowBypass: true`; no interactive approval |
+| Git/`gh` credential masking | ❌ dropped together with `node-forge`; settings accepted for compatibility and reported as not enforced |
+| `credentials.envVars` masking | ❌ dropped together with `node-forge`; settings accepted for compatibility and reported as not enforced |
+| Upstream proxy `${secret:...}` keychain references | ❌ rejected with a clear error; use a literal or `${VAR}` |
+| macOS Keychain / Mach lookups / Windows capabilities | ⚠️ accepted in config; forwarded only as far as MXC/backend supports |
+
+---
+
+## Development
+
+```bash
+npm test
+```
+
+The test suite includes:
+- Unit tests for config merging/validation, path expansion, policy assembly, path enforcement, host-rule evaluation, the local filtering proxy (including host rules, upstream CONNECT chaining, upstream credentials, and CA bundle validation).
+- Real end-to-end tests that invoke the OpenCode plugin hook and then run commands through the MXC launcher on the host (when MXC is supported), covering filesystem denial, missing denied paths, network denial, host allow/block rules through the proxy, exec/MCP mode, and timeout reporting.
+
+Manual CLI sanity checks:
+
+```bash
+node src/cli.js status
+node src/cli.js policy --config .opencode/sandbox.example.json --cwd "$PWD"
+```
+
+## Reference
+
+The Copilot CLI installation used as reference for settings shape and behavior was `/home/dazld/.cache/copilot/pkg/linux-x64/1.0.129` (`@github/copilot@1.0.129`).

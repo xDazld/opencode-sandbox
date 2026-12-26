@@ -1,0 +1,36 @@
+{
+  "name": "opencode-sandbox",
+  "version": "0.1.0",
+  "description": "GitHub Copilot-style local sandboxing for OpenCode, powered by Microsoft eXecution Containers (MXC)",
+  "type": "module",
+  "main": "./src/index.js",
+  "exports": {
+    ".": "./src/index.js",
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "opencode-sandbox": "./src/cli.js"
+  },
+  "files": [
+    "src",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "test:integration": "node --test test/mxc-integration.test.js test/proxy.test.js",
+    "policy": "node src/cli.js policy",
+    "status": "node src/cli.js status"
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "sandbox",
+    "mxc",
+    "copilot"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "@microsoft/mxc-sdk": "^0.8.0",
+    "@opencode/plugin": "^2.6.7"
+  }
+}

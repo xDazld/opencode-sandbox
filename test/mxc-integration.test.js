@@ -1,0 +1,321 @@
+import assert from "node:assert/strict"
+import { spawn } from "node:child_process"
+import fs from "node:fs"
+import http from "node:http"
+import os from "node:os"
+import path from "node:path"
+import test from "node:test"
+import { fileURLToPath } from "node:url"
+import { getPlatformSupport } from "@microsoft/mxc-sdk"
+import plugin from "../src/index.js"
+import { loadSandboxConfig } from "../src/config.js"
+import { resolveEffectivePolicy } from "../src/policy.js"
+
+const RUNNER_PATH = fileURLToPath(new URL("../src/runner.js", import.meta.url))
+
+const support = (() => {
+  try {
+    return getPlatformSupport()
+  } catch (error) {
+    return { isSupported: false, reason: error.message }
+  }
+})()
+const skip = support.isSupported ? false : `MXC not supported on this host: ${support.reason}`
+const skipNetworkHosts = process.platform !== "linux" ? "proxy/host-rule tests currently target Linux" : skip
+
+function makeFakeContext(directory, options) {
+  const shellHooks = {}
+  const ctx = {
+    location: { directory },
+    options,
+    shell: {
+      hook: async (name, callback) => {
+        shellHooks[name] = callback
+        return { dispose() {} }
+      },
+    },
+    tool: {
+      hook: async () => ({ dispose() {} }),
+      transform: async () => ({ dispose() {} }),
+    },
+    mcp: {
+      transform: async () => ({ dispose() {} }),
+    },
+  }
+  return { ctx, shellHooks }
+}
+
+function runProcess(command, args, { cwd, env, timeout = 30000 } = {}) {
+  return new Promise((resolve) => {
+    const child = spawn(command, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"] })
+    let stdout = ""
+    let stderr = ""
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL")
+    }, timeout)
+    child.stdout.on("data", (chunk) => (stdout += chunk.toString()))
+    child.stderr.on("data", (chunk) => (stderr += chunk.toString()))
+    child.on("error", (error) => {
+      clearTimeout(timer)
+      resolve({ code: 125, signal: null, stdout, stderr: stderr + error.message, error })
+    })
+    child.on("close", (code, signal) => {
+      clearTimeout(timer)
+      resolve({ code, signal, stdout, stderr })
+    })
+  })
+}
+
+/**
+ * Run a command exactly the way OpenCode's Shell service does after the
+ * plugin's shell.create.before hook has run.
+ */
+async function runSandboxed({ directory, sandbox, command, extraEnv = {}, timeout = 0 }) {
+  const fake = makeFakeContext(directory, { sandbox })
+  await plugin.setup(fake.ctx)
+  const event = {
+    command,
+    cwd: directory,
+    timeout,
+    shell: "/bin/bash",
+    env: { ...process.env, ...extraEnv },
+  }
+  await fake.shellHooks["create.before"](event)
+  const started = Date.now()
+  const result = await runProcess(event.shell, ["-c", event.command], {
+    cwd: event.cwd,
+    env: event.env,
+    timeout: timeout > 0 ? Math.max(timeout + 5000, 10000) : 30000,
+  })
+  return { ...result, elapsedMs: Date.now() - started, event }
+}
+
+function setupWorkspace(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-sandbox-mxc-"))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const work = path.join(root, "work")
+  const outside = path.join(root, "outside")
+  const home = path.join(root, "home")
+  const tmp = path.join(root, "tmp")
+  for (const dir of [work, outside, home, tmp]) fs.mkdirSync(dir, { recursive: true })
+  fs.writeFileSync(path.join(work, "ok.txt"), "OK-CONTENT\n")
+  fs.writeFileSync(path.join(work, ".env"), "SECRET_IN_ENV=1\n")
+  fs.writeFileSync(path.join(outside, "secret.txt"), "OUTSIDE-SECRET\n")
+  fs.writeFileSync(path.join(home, "secret.txt"), "HOME-SECRET\n")
+  return { root, work, outside, home, tmp }
+}
+
+const baseSandbox = {
+  enabled: true,
+  allowDevToolAccess: false,
+  allowTempStorage: false,
+  auth: { git: false, gh: false },
+  credentials: { envVars: {} },
+}
+
+test("end-to-end: shell hook + MXC runner enforces filesystem policy", { skip }, async (t) => {
+  const ws = setupWorkspace(t)
+  const sandbox = {
+    ...baseSandbox,
+    userPolicy: { filesystem: { deniedPaths: ["**/.env"] } },
+  }
+  const command = [
+    "cat ok.txt",
+    "printf 'written' > new.txt && cat new.txt && echo",
+    "cat .env 2>&1; echo env:$?",
+    `cat ${ws.outside}/secret.txt 2>&1; echo outside:$?`,
+    `cat ${ws.home}/secret.txt 2>&1; echo home:$?`,
+    `touch ${ws.outside}/created 2>&1; echo woutside:$?`,
+    "pwd",
+  ].join("; ")
+
+  const result = await runSandboxed({
+    directory: ws.work,
+    sandbox,
+    command,
+    extraEnv: { HOME: ws.home, TMPDIR: ws.tmp },
+  })
+  assert.equal(result.code, 0, result.stderr)
+  assert.match(result.stdout, /OK-CONTENT/)
+  assert.match(result.stdout, /written/)
+  assert.doesNotMatch(result.stdout, /SECRET_IN_ENV/)
+  assert.doesNotMatch(result.stdout, /OUTSIDE-SECRET/)
+  assert.doesNotMatch(result.stdout, /HOME-SECRET/)
+  assert.match(result.stdout, /env:1/)
+  assert.match(result.stdout, /outside:1/)
+  assert.match(result.stdout, /home:1/)
+  assert.match(result.stdout, /woutside:1/)
+  assert.ok(result.stdout.trimEnd().endsWith(ws.work))
+  assert.equal(fs.readFileSync(path.join(ws.work, "new.txt"), "utf8"), "written")
+  assert.equal(fs.existsSync(path.join(ws.outside, "created")), false)
+})
+
+test("end-to-end: missing denied path is created and blocked", { skip }, async (t) => {
+  const ws = setupWorkspace(t)
+  const locked = path.join(ws.work, "locked.txt")
+  const sandbox = {
+    ...baseSandbox,
+    userPolicy: { filesystem: { deniedPaths: [locked] } },
+  }
+  const result = await runSandboxed({
+    directory: ws.work,
+    sandbox,
+    command: "cat locked.txt 2>&1; echo r:$?; echo x > locked.txt 2>&1; echo w:$?",
+    extraEnv: { HOME: ws.home, TMPDIR: ws.tmp },
+  })
+  assert.equal(result.code, 0, result.stderr)
+  assert.match(result.stdout, /r:1/)
+  assert.match(result.stdout, /w:1/)
+  assert.equal(fs.statSync(locked).isDirectory(), true)
+})
+
+test("end-to-end: allowOutbound=false blocks network access", { skip }, async (t) => {
+  const ws = setupWorkspace(t)
+  const sandbox = {
+    ...baseSandbox,
+    userPolicy: { network: { allowOutbound: false, allowLocalNetwork: false } },
+  }
+  const result = await runSandboxed({
+    directory: ws.work,
+    sandbox,
+    command: "curl -sS -m 5 -o /dev/null https://example.com 2>&1; echo curl:$?",
+    extraEnv: { HOME: ws.home, TMPDIR: ws.tmp },
+  })
+  assert.equal(result.code, 0, result.stderr)
+  assert.match(result.stdout, /curl:[1-9]/)
+})
+
+test("end-to-end: local filtering proxy enforces host allow/block rules", { skip: skipNetworkHosts }, async (t) => {
+  const ws = setupWorkspace(t)
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { "content-type": "text/plain" })
+    res.end("LOCAL-TARGET")
+  })
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve))
+  t.after(() => server.close())
+  const port = server.address().port
+
+  const allowed = {
+    ...baseSandbox,
+    userPolicy: {
+      network: {
+        allowOutbound: true,
+        allowLocalNetwork: true,
+        allowedHosts: ["127.0.0.1"],
+      },
+    },
+  }
+  const allowedResult = await runSandboxed({
+    directory: ws.work,
+    sandbox: allowed,
+    command: `curl -fsS -m 8 -w ' http:%{http_code}' http://127.0.0.1:${port}/ok; echo`,
+    extraEnv: { HOME: ws.home, TMPDIR: ws.tmp },
+  })
+  assert.equal(allowedResult.code, 0, allowedResult.stderr)
+  assert.match(allowedResult.stdout, /LOCAL-TARGET/)
+  assert.match(allowedResult.stdout, /http:200/)
+
+  const blockedByAllowlist = {
+    ...baseSandbox,
+    userPolicy: {
+      network: {
+        allowOutbound: true,
+        allowLocalNetwork: true,
+        allowedHosts: ["example.com"],
+      },
+    },
+  }
+  const blockedResult = await runSandboxed({
+    directory: ws.work,
+    sandbox: blockedByAllowlist,
+    command: `curl -fsS -m 8 http://127.0.0.2:${port}/ok 2>&1; echo curl:$?`,
+    extraEnv: { HOME: ws.home, TMPDIR: ws.tmp },
+  })
+  assert.equal(blockedResult.code, 0, blockedResult.stderr)
+  assert.match(blockedResult.stdout, /curl:[1-9]/)
+  assert.doesNotMatch(blockedResult.stdout, /LOCAL-TARGET/)
+
+  const blockedByDeny = {
+    ...baseSandbox,
+    userPolicy: {
+      network: {
+        allowOutbound: true,
+        allowLocalNetwork: true,
+        blockedHosts: ["127.0.0.1"],
+      },
+    },
+  }
+  const deniedResult = await runSandboxed({
+    directory: ws.work,
+    sandbox: blockedByDeny,
+    command: `curl -fsS -m 8 http://127.0.0.1:${port}/ok 2>&1; echo curl:$?`,
+    extraEnv: { HOME: ws.home, TMPDIR: ws.tmp },
+  })
+  assert.equal(deniedResult.code, 0, deniedResult.stderr)
+  assert.match(deniedResult.stdout, /curl:[1-9]/)
+  assert.doesNotMatch(deniedResult.stdout, /LOCAL-TARGET/)
+})
+
+test("end-to-end: exec mode (MCP) streams stdin/stdout inside the sandbox", { skip }, async (t) => {
+  const ws = setupWorkspace(t)
+  const { sandbox } = loadSandboxConfig({
+    options: { sandbox: baseSandbox },
+    directory: ws.work,
+    env: process.env,
+  })
+  const policy = resolveEffectivePolicy({
+    sandbox,
+    cwd: ws.work,
+    workspace: ws.work,
+    env: process.env,
+    platform: process.platform,
+    prepare: true,
+  })
+  const code = [
+    'let data = ""',
+    'process.stdin.on("data", (chunk) => (data += chunk))',
+    'process.stdin.on("end", () => {',
+    '  const fs = require("node:fs")',
+    '  let secret = "unreadable"',
+    '  try { secret = fs.readFileSync(process.env.OUTSIDE_SECRET, "utf8") } catch (error) { secret = error.code }',
+    '  console.log("EXEC-OK:" + data.trim() + ":" + secret)',
+    '})',
+  ].join("\n")
+  const child = spawn(RUNNER_PATH, [process.execPath, "-e", code], {
+    cwd: ws.work,
+    env: {
+      ...process.env,
+      HOME: ws.home,
+      TMPDIR: ws.tmp,
+      OUTSIDE_SECRET: path.join(ws.outside, "secret.txt"),
+      OPENCODE_SANDBOX_POLICY: Buffer.from(JSON.stringify(policy)).toString("base64"),
+      OPENCODE_SANDBOX_CWD: ws.work,
+      OPENCODE_SANDBOX_MODE: "exec",
+      OPENCODE_SANDBOX_TIMEOUT: "0",
+    },
+    stdio: ["pipe", "pipe", "pipe"],
+  })
+  let stdout = ""
+  let stderr = ""
+  child.stdout.on("data", (chunk) => (stdout += chunk.toString()))
+  child.stderr.on("data", (chunk) => (stderr += chunk.toString()))
+  child.stdin.write("hello-stdin\n")
+  child.stdin.end()
+  const exitCode = await new Promise((resolve) => child.on("close", resolve))
+  assert.equal(exitCode, 0, stderr)
+  assert.equal(stdout.trim(), "EXEC-OK:hello-stdin:ENOENT")
+})
+
+test("end-to-end: shell timeout is reported by MXC", { skip }, async (t) => {
+  const ws = setupWorkspace(t)
+  const sandbox = { ...baseSandbox }
+  const result = await runSandboxed({
+    directory: ws.work,
+    sandbox,
+    command: "sleep 1",
+    timeout: 250,
+    extraEnv: { HOME: ws.home, TMPDIR: ws.tmp },
+  })
+  assert.notEqual(result.code, 0)
+  assert.match(result.stderr, /timed out/i)
+})
