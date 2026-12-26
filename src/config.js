@@ -43,6 +43,7 @@ export const SANDBOX_CONFIG_FILENAME = "sandbox.json"
 export function createDefaultSandboxConfig() {
   return {
     enabled: true,
+    enforce: false,
     addCurrentWorkingDirectory: true,
     sandboxMcpServers: true,
     computerUseBypass: false,
@@ -150,6 +151,7 @@ export function normalizeSandboxConfig(input) {
 
   const booleans = [
     "enabled",
+    "enforce",
     "addCurrentWorkingDirectory",
     "sandboxMcpServers",
     "computerUseBypass",
@@ -282,19 +284,35 @@ function parseEnvToggle(value) {
 /**
  * Load the effective sandbox configuration.
  *
- * @returns {{ sandbox: object, sources: string[] }}
+ * Device/global enforcement: `enforce: true` in the global config
+ * (`~/.config/opencode/sandbox.json`), in an explicit
+ * `$OPENCODE_SANDBOX_CONFIG` file, or via `OPENCODE_SANDBOX_ENFORCE=1` forces
+ * `enabled: true` and pins `allowBypass` to the device-level value after all
+ * project files, plugin options and disable environment toggles are merged.
+ * Project-level `enforce` values are ignored.
+ *
+ * @returns {{ sandbox: object, sources: string[], enforced: boolean }}
  */
 export function loadSandboxConfig({ options, directory, env = process.env } = {}) {
   const sources = []
   let merged = {}
+  let deviceConfig = {}
 
   const unwrap = (parsed) =>
     isPlainObject(parsed) && isPlainObject(parsed.sandbox) ? parsed.sandbox : parsed
 
-  for (const file of configFileCandidates({ directory, env })) {
+  const candidates = configFileCandidates({ directory, env })
+  const globalFile = candidates[0]
+  const explicitFile = env.OPENCODE_SANDBOX_CONFIG ? path.resolve(env.OPENCODE_SANDBOX_CONFIG) : undefined
+
+  for (const file of candidates) {
     const parsed = readJsonFile(file)
     if (parsed === undefined) continue
-    merged = deepMerge(merged, unwrap(parsed))
+    const value = unwrap(parsed)
+    merged = deepMerge(merged, value)
+    if (file === globalFile || (explicitFile && path.resolve(file) === explicitFile)) {
+      deviceConfig = deepMerge(deviceConfig, value)
+    }
     sources.push(file)
   }
 
@@ -314,8 +332,17 @@ export function loadSandboxConfig({ options, directory, env = process.env } = {}
     sources.push("environment")
   }
 
+  const envEnforce = parseEnvToggle(env.OPENCODE_SANDBOX_ENFORCE)
+  const enforced = envEnforce !== undefined ? envEnforce : deviceConfig.enforce === true
+  merged.enforce = enforced
+  if (enforced) {
+    // A device/global lock wins over project settings and environment toggles.
+    merged.enabled = true
+    merged.allowBypass = deviceConfig.allowBypass === true
+  }
+
   const sandbox = normalizeSandboxConfig(merged)
-  return { sandbox, sources }
+  return { sandbox, sources, enforced }
 }
 
 /**

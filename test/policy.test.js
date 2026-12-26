@@ -130,6 +130,10 @@ test("resolveEffectivePolicy mirrors Copilot's default filesystem grants", { ski
   assert.match(report, /Read\/write:/)
   assert.match(report, /Network:/)
   assert.match(report, /allowOutbound: true/)
+  assert.match(report, /Enforced by device policy: no/)
+
+  const enforcedPolicy = { ...policy, enforce: true }
+  assert.match(formatPolicyReport(enforcedPolicy), /Enforced by device policy: yes \(project settings cannot disable sandboxing\)/)
 })
 
 test("repository root is read/write when it is the working directory", { skip: !linux }, (t) => {

@@ -607,6 +607,7 @@ export function resolveEffectivePolicy({ sandbox, cwd, env = process.env, platfo
     platform: pkey,
     cwd: resolvedCwd,
     workspace: resolvedWorkspace,
+    enforce: sandbox.enforce === true,
     containment: sandbox.containment,
     filesystem,
     network,
@@ -630,6 +631,9 @@ export function formatPolicyReport(policy) {
   const lines = []
   lines.push(`Sandbox policy (${policy.platform})`)
   lines.push(`Working directory: ${policy.cwd}`)
+  lines.push(
+    `Enforced by device policy: ${policy.enforce ? "yes (project settings cannot disable sandboxing)" : "no"}`,
+  )
   lines.push("")
   lines.push("Filesystem:")
   lines.push("  Read/write:")
