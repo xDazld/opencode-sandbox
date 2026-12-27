@@ -254,12 +254,29 @@ test("execute.after hook appends the sandbox reminder to failed shell commands a
     result: { content: "cat: /secret: Permission denied", metadata: { exitCode: 1 } },
   }
   await fake.toolHooks["execute.after"](failed)
-  assert.match(failed.result.content, /this failure may be caused by the active sandbox policy/)
-  assert.match(failed.result.content, /<sandbox is active>/)
+  assert.match(failed.result.content, /<sandbox is active and blocked this command/)
   // Not appended twice
   const once = failed.result.content
   await fake.toolHooks["execute.after"](failed)
   assert.equal(failed.result.content, once)
+
+  const ambiguous = {
+    tool: "shell",
+    status: "completed",
+    input: { command: "cat /home/me/.config/secret" },
+    result: { content: "cat: /home/me/.config/secret: No such file or directory", metadata: { exitCode: 1 } },
+  }
+  await fake.toolHooks["execute.after"](ambiguous)
+  assert.match(ambiguous.result.content, /this failure may be caused by the active sandbox policy/)
+
+  const noFingerprint = {
+    tool: "shell",
+    status: "completed",
+    input: { command: "false" },
+    result: { content: "Error: 3 tests failed", metadata: { exitCode: 1 } },
+  }
+  await fake.toolHooks["execute.after"](noFingerprint)
+  assert.match(noFingerprint.result.content, /failed without a recognised denial fingerprint/)
 
   const succeeded = {
     tool: "shell",
@@ -278,7 +295,7 @@ test("execute.after hook appends the sandbox reminder to failed shell commands a
   }
   await fake.toolHooks["execute.after"](errorEvent)
   assert.match(errorEvent.error.message, /boom/)
-  assert.match(errorEvent.error.message, /<sandbox is active>/)
+  assert.match(errorEvent.error.message, /failed without a recognised denial fingerprint/)
 
   const restore = setEnv(t, { OPENCODE_SANDBOX_ENABLED: "0" })
   const disabled = makeFakeContext(dir, { sandbox: { enabled: false } })

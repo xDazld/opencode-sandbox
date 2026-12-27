@@ -17,7 +17,7 @@ import {
   appendToolResultReminder,
   buildFailureReminder,
   buildSystemReminder,
-  shouldAppendFailureReminder,
+  classifySandboxFailure,
 } from "./reminders.js"
 
 const RUNNER_PATH = fileURLToPath(new URL("./runner.js", import.meta.url))
@@ -184,11 +184,13 @@ export default Plugin.define({
     let afterToolRegistration
     try {
       afterToolRegistration = await ctx.tool.hook("execute.after", async (event) => {
-        if (!shouldAppendFailureReminder(event)) return
+        const classification = classifySandboxFailure(event)
+        if (!classification) return
         try {
-          const { sandbox, policy } = policyFor(ctx.location.directory, process.env, { prepare: false })
-          if (!sandbox.enabled || !policy) return
-          appendToolResultReminder(event, buildFailureReminder({ policy }))
+          const { sandbox } = readConfig()
+          if (!sandbox.enabled) return
+          const reminder = buildFailureReminder(classification)
+          if (reminder) appendToolResultReminder(event, reminder)
         } catch {
           // Do not mask the original tool failure with a config error.
         }

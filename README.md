@@ -216,17 +216,25 @@ Mirroring Copilot's `<sandbox is active>` guidance:
   - what filesystem/network restrictions apply
   - guidance not to attempt workarounds on permission, read-only filesystem, network, TLS, or connection errors, and to use the `sandbox_policy` tool (the OpenCode equivalent of Copilot's `/sandbox policy`)
   - the reminder is added once per request and never duplicated.
-- `ctx.tool.hook("execute.after")` appends failure guidance to failed sandboxed shell results (nonzero exit code or denial fingerprints such as `Permission denied`, `Read-only file system`, `CONNECT tunnel failed`, `Could not resolve host`, etc.):
-  ```
-  <sandbox is active> this failure may be caused by the active sandbox policy. Do not attempt workarounds.
-  If you suspect the sandbox blocked this, ask the user to review their sandbox policy. ...
-  Use the sandbox_policy tool to inspect the effective filesystem, network and device-enforcement policy.</sandbox>
-  ```
-- Thrown tool errors (including built-in file-tool path violations) get the same reminder appended, and path-policy denials include the Copilot-style instruction:
-  ```
-  <sandbox is active and blocked this command. Do not attempt workarounds (alternative paths, retries, fallback tools). ...>
-  ```
-- Successful shell commands are left untouched; reminders are not appended twice.
+- `ctx.tool.hook("execute.after")` classifies failed `shell` tool results using Copilot-style denial fingerprints and appends the matching Copilot guidance:
+  1. **Network policy block** →
+     - if a blocked host can be extracted: `<sandbox is active and blocked outbound access to <host>. ... allow <host> in their sandbox network policy ...>`
+     - otherwise: `<sandbox is active and blocked this command's network access. ...>`
+  2. **Strong filesystem/OS denial fingerprint** (`Permission denied`, `Read-only file system`, `Operation not permitted`, `EACCES`, `EPERM`, `Access is denied`, sandbox-policy denial strings) →
+     `<sandbox is active and blocked this command. Do not attempt workarounds (alternative paths, retries, fallback tools). ...>`
+  3. **Ambiguous fingerprint** (`No such file or directory` / `ENOENT`, `Could not resolve host`, `Network is unreachable` / `ENETUNREACH`, `Connection refused` / `ECONNREFUSED`, TLS certificate verification errors) →
+     `<sandbox is active> this failure may be caused by the active sandbox policy. Do not attempt workarounds. ...>`
+  4. **Failure with no recognised fingerprint** →
+     `<sandbox is active and this command failed without a recognised denial fingerprint, so the failure may or may not be policy-related. Do not retry or attempt workarounds. ...>`
+- Trigger rules:
+  - Successful shell commands (metadata exit code `0`) never get a hint, even if their output contains permission-like words.
+  - Non-zero exit codes trigger classification. If OpenCode provides no numeric exit code, the output must look like a failure (denial/ambiguous fingerprint or an `exit code: N` line) to trigger a hint.
+  - Already annotated output (containing `<sandbox is active...`) is not annotated again.
+  - Non-shell tool errors are not given shell failure hints; built-in file-tool path denials include this text directly from `src/path-policy.js`:
+    ```
+    <sandbox is active and blocked this command. Do not attempt workarounds (alternative paths, retries, fallback tools). ...>
+    ```
+  - Remaining differences from Copilot: Copilot has native denial-detection events/denial capture; this plugin infers the category from OpenCode's exit code and output text. The credential-proxy certificate-rejection hint is not applicable because credential masking was removed.
 
 ### Git configuration inside the sandbox
 
