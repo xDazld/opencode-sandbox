@@ -3,22 +3,30 @@ import { execFileSync } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import test from "node:test"
+import { afterEach, test } from "bun:test"
 import {
   GIT_DEV_NULL,
   applyGitConfigEnv,
   prepareGitConfig,
   readHostGitConfigValue,
-} from "../src/git-config.js"
+} from "../src/git-config.ts"
 
-function tempDir(t) {
+const cleanups: Array<() => void | Promise<void>> = []
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const cleanup = cleanups.pop()
+    if (cleanup) await cleanup()
+  }
+})
+
+function tempDir(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-sandbox-gitconfig-"))
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }))
   return dir
 }
 
 test("prepareGitConfig isolates global config and Git helper/ignore files when auth.git is off", () => {
-  const entries = []
+  const entries: string[] = []
   const plan = prepareGitConfig({
     cwd: "/tmp",
     authGit: false,
@@ -38,7 +46,7 @@ test("prepareGitConfig isolates global config and Git helper/ignore files when a
 })
 
 test("prepareGitConfig restores host Git config and identity when auth.git is on", () => {
-  const values = {
+  const values: Record<string, string> = {
     "user.name": "Patrick",
     "user.email": "pcr@doggo.dance",
     "pull.rebase": "false",
@@ -62,7 +70,7 @@ test("prepareGitConfig restores host Git config and identity when auth.git is on
 })
 
 test("applyGitConfigEnv preserves existing GIT_CONFIG_* entries", () => {
-  const env = {
+  const env: Record<string, string> = {
     GIT_CONFIG_COUNT: "1",
     GIT_CONFIG_KEY_0: "user.name",
     GIT_CONFIG_VALUE_0: "Existing",
@@ -80,15 +88,15 @@ test("applyGitConfigEnv preserves existing GIT_CONFIG_* entries", () => {
   assert.equal(env.GIT_CONFIG_VALUE_2, "")
 })
 
-test("readHostGitConfigValue reads global and repo-local host config", (t) => {
-  const root = tempDir(t)
+test("readHostGitConfigValue reads global and repo-local host config", () => {
+  const root = tempDir()
   const home = path.join(root, "home")
   const repo = path.join(root, "repo")
   fs.mkdirSync(home, { recursive: true })
   fs.mkdirSync(repo, { recursive: true })
   fs.writeFileSync(path.join(home, ".gitconfig"), "[user]\n\tname = Global User\n\temail = global@example.com\n")
   // Ignore any GIT_CONFIG_* values injected by a sandboxed test runner.
-  const env = { ...process.env, HOME: home }
+  const env: NodeJS.ProcessEnv = { ...process.env, HOME: home }
   for (const key of Object.keys(env)) {
     if (key.startsWith("GIT_CONFIG_")) delete env[key]
   }

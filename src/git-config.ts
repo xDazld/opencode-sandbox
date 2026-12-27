@@ -11,6 +11,29 @@
 
 import { spawnSync } from "node:child_process"
 
+export interface GitConfigEntry {
+  key: string
+  value: string
+}
+
+export interface GitConfigIdentity {
+  name?: string
+  email?: string
+}
+
+export interface PrepareGitConfigInput {
+  cwd: string
+  env?: NodeJS.ProcessEnv
+  authGit?: boolean
+  readConfig?: (input: { cwd: string; env: NodeJS.ProcessEnv; key: string }) => string | undefined
+}
+
+export interface PreparedGitConfig {
+  env: Record<string, string>
+  entries: GitConfigEntry[]
+  identity: GitConfigIdentity
+}
+
 export const GIT_DEV_NULL = process.platform === "win32" ? "NUL" : "/dev/null"
 
 export const ISOLATED_GIT_CONFIG = Object.freeze([
@@ -38,7 +61,15 @@ export const RESTORED_GIT_CONFIG_KEYS = Object.freeze([
  * Default host reader: runs `git config --get <key>` outside the sandbox with
  * the command's environment and working directory.
  */
-export function readHostGitConfigValue({ cwd, env = process.env, key } = {}) {
+export function readHostGitConfigValue({
+  cwd,
+  env = process.env,
+  key,
+}: {
+  cwd: string
+  env?: NodeJS.ProcessEnv
+  key: string
+}): string | undefined {
   try {
     const result = spawnSync("git", ["config", "--get", key], {
       cwd,
@@ -56,23 +87,15 @@ export function readHostGitConfigValue({ cwd, env = process.env, key } = {}) {
 
 /**
  * Build the Git config entries for a sandboxed child.
- *
- * @param {object} params
- * @param {string} params.cwd
- * @param {object} [params.env]
- * @param {boolean} [params.authGit]
- * @param {(input: { cwd: string, env: object, key: string }) => string | undefined} [params.readConfig]
- * @returns {{ env: Record<string,string>, entries: Array<{ key: string, value: string }>,
- *             identity: { name?: string, email?: string } }}
  */
 export function prepareGitConfig({
   cwd,
   env = process.env,
   authGit = false,
   readConfig = readHostGitConfigValue,
-} = {}) {
-  const entries = ISOLATED_GIT_CONFIG.map((entry) => ({ ...entry }))
-  const identity = {}
+}: PrepareGitConfigInput): PreparedGitConfig {
+  const entries: GitConfigEntry[] = ISOLATED_GIT_CONFIG.map((entry) => ({ ...entry }))
+  const identity: GitConfigIdentity = {}
 
   if (authGit) {
     for (const key of RESTORED_GIT_CONFIG_KEYS) {
@@ -98,7 +121,7 @@ export function prepareGitConfig({
  * GIT_CONFIG_COUNT / GIT_CONFIG_KEY_n / GIT_CONFIG_VALUE_n mechanism,
  * preserving any entries the host environment already provided.
  */
-export function applyGitConfigEnv(env, entries) {
+export function applyGitConfigEnv(env: Record<string, string | undefined>, entries: GitConfigEntry[]): Record<string, string | undefined> {
   if (!entries || entries.length === 0) return env
   let count = Number.parseInt(env.GIT_CONFIG_COUNT || "0", 10)
   if (!Number.isInteger(count) || count < 0) count = 0

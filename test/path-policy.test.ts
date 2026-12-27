@@ -2,10 +2,18 @@ import assert from "node:assert/strict"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import test from "node:test"
-import { checkPathAccess, enforceToolPaths, extractToolPaths } from "../src/path-policy.js"
+import { afterEach, test } from "bun:test"
+import { checkPathAccess, enforceToolPaths, extractToolPaths } from "../src/path-policy.ts"
 
-function makePolicy(work) {
+const cleanups: Array<() => void | Promise<void>> = []
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const cleanup = cleanups.pop()
+    if (cleanup) await cleanup()
+  }
+})
+
+function makePolicy(work: string) {
   return {
     cwd: work,
     filesystem: {
@@ -16,9 +24,9 @@ function makePolicy(work) {
   }
 }
 
-test("checkPathAccess implements most-specific grant, denied precedence, system read-only and default deny", (t) => {
+test("checkPathAccess implements most-specific grant, denied precedence, system read-only and default deny", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-sandbox-paths-"))
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  cleanups.push(() => fs.rmSync(root, { recursive: true, force: true }))
   const work = path.join(root, "work")
   fs.mkdirSync(path.join(work, "config"), { recursive: true })
   fs.mkdirSync(path.join(work, "secrets"), { recursive: true })
@@ -30,17 +38,17 @@ test("checkPathAccess implements most-specific grant, denied precedence, system 
   fs.writeFileSync(path.join(outside, "secret.txt"), "secret")
   fs.symlinkSync(path.join(outside, "secret.txt"), path.join(work, "escape-link"))
   const policy = makePolicy(work)
-  const opts = { cwd: work, platform: "linux", env: process.env }
+  const opts = { cwd: work, platform: "linux" as const, env: process.env }
 
   assert.equal(checkPathAccess(policy, "file.txt", "read", opts).allowed, true)
   assert.equal(checkPathAccess(policy, path.join(work, "file.txt"), "write", opts).allowed, true)
   assert.equal(checkPathAccess(policy, path.join(work, "config", "settings.json"), "read", opts).allowed, true)
   const readOnly = checkPathAccess(policy, path.join(work, "config", "settings.json"), "write", opts)
   assert.equal(readOnly.allowed, false)
-  assert.match(readOnly.reason, /read-only/)
+  assert.match(readOnly.reason ?? "", /read-only/)
   const denied = checkPathAccess(policy, path.join(work, "secrets", "token.txt"), "read", opts)
   assert.equal(denied.allowed, false)
-  assert.match(denied.reason, /denied/)
+  assert.match(denied.reason ?? "", /denied/)
 
   assert.equal(checkPathAccess(policy, "/etc/hosts", "read", opts).allowed, true)
   assert.equal(checkPathAccess(policy, "/etc/hosts", "write", opts).allowed, false)
@@ -51,15 +59,15 @@ test("checkPathAccess implements most-specific grant, denied precedence, system 
   assert.equal(checkPathAccess(policy, path.join(work, "escape-link"), "read", opts).allowed, false)
 })
 
-test("checkPathAccess handles read-only overrides of a parent readwrite grant", (t) => {
+test("checkPathAccess handles read-only overrides of a parent readwrite grant", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-sandbox-paths-"))
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  cleanups.push(() => fs.rmSync(root, { recursive: true, force: true }))
   const work = path.join(root, "work")
   fs.mkdirSync(path.join(work, "keys"), { recursive: true })
   fs.writeFileSync(path.join(work, "keys", "id_rsa"), "key")
   const policy = makePolicy(work)
   policy.filesystem.readonlyPaths.push(path.join(work, "keys"))
-  const opts = { cwd: work, platform: "linux", env: process.env }
+  const opts = { cwd: work, platform: "linux" as const, env: process.env }
   assert.equal(checkPathAccess(policy, path.join(work, "keys", "id_rsa"), "read", opts).allowed, true)
   assert.equal(checkPathAccess(policy, path.join(work, "keys", "id_rsa"), "write", opts).allowed, false)
   assert.equal(checkPathAccess(policy, path.join(work, "other.txt"), "write", opts).allowed, true)
@@ -88,17 +96,18 @@ test("extractToolPaths understands read/write/edit/patch/glob/grep inputs", () =
   ])
 })
 
-test("enforceToolPaths throws a useful error for violations", (t) => {
+test("enforceToolPaths throws a useful error for violations", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-sandbox-paths-"))
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  cleanups.push(() => fs.rmSync(root, { recursive: true, force: true }))
   const work = path.join(root, "work")
   fs.mkdirSync(path.join(work, "secrets"), { recursive: true })
   const policy = makePolicy(work)
-  const opts = { cwd: work, platform: "linux", env: process.env }
+  const opts = { cwd: work, platform: "linux" as const, env: process.env }
   assert.doesNotThrow(() => enforceToolPaths(policy, "write", { filePath: "ok.txt", content: "x" }, opts))
   assert.throws(
     () => enforceToolPaths(policy, "read", { filePath: path.join(work, "secrets", "token.txt") }, opts),
-    (error) => {
+    (error: unknown) => {
+      assert.ok(error instanceof Error)
       assert.match(error.message, /read of ".*secrets\/token\.txt" is blocked by the sandbox policy/)
       assert.match(error.message, /<sandbox is active and blocked this command/)
       return true

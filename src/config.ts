@@ -25,22 +25,27 @@
  *     }
  *   }
  *
- * Files read (later sources override earlier ones, objects are deep-merged,
- * arrays are replaced):
+ * Device/global sources (trusted baseline, deep-merged in order):
  *   1. ~/.config/opencode/sandbox.json
- *   2. <project>/.opencode/sandbox.json
- *   3. the file named by OPENCODE_SANDBOX_CONFIG
- *   4. plugin options from opencode.json (`options.sandbox` or `options` itself)
- *   5. OPENCODE_SANDBOX / OPENCODE_SANDBOX_ENABLED environment overrides
+ *   2. the file named by OPENCODE_SANDBOX_CONFIG
+ *   3. OPENCODE_SANDBOX / OPENCODE_SANDBOX_ENABLED / OPENCODE_SANDBOX_DISABLE
+ *      environment overrides
+ *
+ * Project-level sources (untrusted overlay, restrictive-only via
+ * composeRestrictiveConfig):
+ *   1. <project>/.opencode/sandbox.json
+ *   2. <project>/sandbox.json
+ *   3. plugin options from opencode.json (`options.sandbox` or `options` itself)
  */
 
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import type { SandboxConfig } from "./types.ts"
 
 export const SANDBOX_CONFIG_FILENAME = "sandbox.json"
 
-export function createDefaultSandboxConfig() {
+export function createDefaultSandboxConfig(): SandboxConfig {
   return {
     enabled: true,
     addCurrentWorkingDirectory: true,
@@ -93,15 +98,15 @@ export function createDefaultSandboxConfig() {
   }
 }
 
-function isPlainObject(value) {
+export function isPlainObject(value: unknown): value is Record<string, any> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
-export function deepMerge(base, override) {
+export function deepMerge<T = any>(base: T, override: unknown): T {
   if (!isPlainObject(base) || !isPlainObject(override)) {
-    return override === undefined ? base : override
+    return (override === undefined ? base : override) as T
   }
-  const result = { ...base }
+  const result: Record<string, any> = { ...base }
   for (const [key, value] of Object.entries(override)) {
     if (value === undefined) continue
     if (isPlainObject(value) && isPlainObject(result[key])) {
@@ -114,16 +119,16 @@ export function deepMerge(base, override) {
       result[key] = value
     }
   }
-  return result
+  return result as T
 }
 
-function expectBoolean(value, field) {
+function expectBoolean(value: unknown, field: string): asserts value is boolean {
   if (typeof value !== "boolean") {
     throw new Error(`opencode-sandbox: ${field} must be a boolean`)
   }
 }
 
-function expectStringArray(value, field) {
+function expectStringArray(value: unknown, field: string): asserts value is string[] {
   if (!Array.isArray(value) || value.some((item) => typeof item !== "string")) {
     throw new Error(`opencode-sandbox: ${field} must be an array of strings`)
   }
@@ -134,13 +139,13 @@ function expectStringArray(value, field) {
  * bare sandbox object or an object with a top-level `sandbox` key (the
  * Copilot settings.json wrapper).
  */
-export function normalizeSandboxConfig(input) {
+export function normalizeSandboxConfig(input: unknown): SandboxConfig {
   let raw = input === undefined || input === null ? {} : input
   if (isPlainObject(raw) && isPlainObject(raw.sandbox)) raw = raw.sandbox
   if (!isPlainObject(raw)) {
     throw new Error("opencode-sandbox: sandbox configuration must be an object")
   }
-  const config = deepMerge(createDefaultSandboxConfig(), raw)
+  const config: Record<string, any> = deepMerge(createDefaultSandboxConfig(), raw)
 
   // Copilot's legacy/deprecated macOS location.
   const legacySeatbelt = config.userPolicy?.experimental?.seatbelt
@@ -235,34 +240,38 @@ export function normalizeSandboxConfig(input) {
   expectStringArray(seatbelt.extraMachRegisters, "sandbox.userPolicy.seatbelt.extraMachRegisters")
   expectStringArray(config.userPolicy.capabilities, "sandbox.userPolicy.capabilities")
 
-  return config
+  return config as unknown as SandboxConfig
 }
 
-function readJsonFile(filePath) {
+function readJsonFile(filePath: string): unknown | undefined {
   let text
   try {
     text = fs.readFileSync(filePath, "utf8")
   } catch (error) {
-    if (error && error.code === "ENOENT") return undefined
-    throw new Error(`opencode-sandbox: could not read ${filePath}: ${error.message}`)
+    const code = (error as NodeJS.ErrnoException | undefined)?.code
+    if (code === "ENOENT") return undefined
+    const message = error instanceof Error ? error.message : String(error)
+    throw new Error(`opencode-sandbox: could not read ${filePath}: ${message}`)
   }
   try {
     return JSON.parse(text)
   } catch (error) {
-    throw new Error(`opencode-sandbox: invalid JSON in ${filePath}: ${error.message}`)
+    const message = error instanceof Error ? error.message : String(error)
+    throw new Error(`opencode-sandbox: invalid JSON in ${filePath}: ${message}`)
   }
 }
 
-function pickSandboxOptions(options) {
+function pickSandboxOptions(options: unknown): Record<string, any> | undefined {
   if (!isPlainObject(options)) return undefined
   if (isPlainObject(options.sandbox)) return options.sandbox
   const copy = { ...options }
   delete copy.configFile
   delete copy.nodePath
+  delete copy.bunPath
   return copy
 }
 
-function hasPath(obj, keys) {
+function hasPath(obj: unknown, keys: string[]): boolean {
   let current = obj
   for (const key of keys) {
     if (!isPlainObject(current) || !Object.prototype.hasOwnProperty.call(current, key)) return false
@@ -271,8 +280,8 @@ function hasPath(obj, keys) {
   return true
 }
 
-function getPath(obj, keys) {
-  let current = obj
+function getPath(obj: unknown, keys: string[]): any {
+  let current: any = obj
   for (const key of keys) {
     if (current === null || current === undefined) return undefined
     current = current[key]
@@ -280,7 +289,7 @@ function getPath(obj, keys) {
   return current
 }
 
-function setPath(obj, keys, value) {
+function setPath(obj: Record<string, any>, keys: string[], value: unknown): void {
   let current = obj
   for (let i = 0; i < keys.length - 1; i++) {
     if (!isPlainObject(current[keys[i]])) current[keys[i]] = {}
@@ -289,7 +298,7 @@ function setPath(obj, keys, value) {
   current[keys[keys.length - 1]] = value
 }
 
-function unionArrays(base, extra) {
+function unionArrays(base: unknown, extra: unknown): any[] {
   const out = [...(Array.isArray(base) ? base : [])]
   for (const item of Array.isArray(extra) ? extra : []) {
     if (!out.includes(item)) out.push(item)
@@ -297,7 +306,7 @@ function unionArrays(base, extra) {
   return out
 }
 
-function intersectArrays(base, allowed) {
+function intersectArrays(base: unknown, allowed: unknown): any[] {
   const allowedSet = new Set(Array.isArray(allowed) ? allowed : [])
   return (Array.isArray(base) ? base : []).filter((item) => allowedSet.has(item))
 }
@@ -323,7 +332,7 @@ function intersectArrays(base, allowed) {
  *
  * @returns {{ sandbox: object, ignored: string[] }}
  */
-export function composeRestrictiveConfig(baseRaw = {}, overlayRaw = {}) {
+export function composeRestrictiveConfig(baseRaw: unknown = {}, overlayRaw: unknown = {}): { sandbox: SandboxConfig; ignored: string[] } {
   const base = normalizeSandboxConfig(baseRaw)
   const overlay = isPlainObject(overlayRaw) ? overlayRaw : {}
   const result = structuredClone(base)
@@ -486,7 +495,7 @@ export function composeRestrictiveConfig(baseRaw = {}, overlayRaw = {}) {
   return { sandbox: result, ignored }
 }
 
-export function configFileCandidates({ directory, env = process.env }) {
+export function configFileCandidates({ directory, env = process.env }: { directory?: string; env?: NodeJS.ProcessEnv } = {}): string[] {
   const home = env.HOME || os.homedir()
   const xdg = env.XDG_CONFIG_HOME || path.join(home, ".config")
   const candidates = [path.join(xdg, "opencode", SANDBOX_CONFIG_FILENAME)]
@@ -500,7 +509,7 @@ export function configFileCandidates({ directory, env = process.env }) {
   return candidates
 }
 
-function parseEnvToggle(value) {
+function parseEnvToggle(value: unknown): boolean | undefined {
   if (value === undefined || value === "") return undefined
   const normalized = String(value).trim().toLowerCase()
   if (["1", "true", "yes", "on", "enable", "enabled"].includes(normalized)) return true
@@ -519,18 +528,19 @@ function parseEnvToggle(value) {
  *
  * @returns {{ sandbox: object, sources: string[], ignored: string[] }}
  */
-export function loadSandboxConfig({ options, directory, env = process.env } = {}) {
-  const sources = []
-  let deviceConfig = {}
-  let projectConfig = {}
+export function loadSandboxConfig({ options, directory, env = process.env }: { options?: unknown; directory?: string; env?: NodeJS.ProcessEnv } = {}): { sandbox: SandboxConfig; sources: string[]; ignored: string[] } {
+  const sources: string[] = []
+  let deviceConfig: Record<string, any> = {}
+  let projectConfig: Record<string, any> = {}
 
-  const unwrap = (parsed) =>
+  const unwrap = (parsed: unknown): any =>
     isPlainObject(parsed) && isPlainObject(parsed.sandbox) ? parsed.sandbox : parsed
 
   const candidates = configFileCandidates({ directory, env })
   const globalFile = candidates[0]
   const explicitFile = env.OPENCODE_SANDBOX_CONFIG ? path.resolve(env.OPENCODE_SANDBOX_CONFIG) : undefined
-  const isDeviceFile = (file) => file === globalFile || Boolean(explicitFile && path.resolve(file) === explicitFile)
+  const isDeviceFile = (file: string): boolean =>
+    file === globalFile || Boolean(explicitFile && path.resolve(file) === explicitFile)
 
   for (const file of candidates) {
     const parsed = readJsonFile(file)
@@ -572,8 +582,8 @@ export function loadSandboxConfig({ options, directory, env = process.env } = {}
  *
  * @returns {{ value: string | undefined, missing: string[] }}
  */
-export function expandConfigValue(input, env = process.env, { failOnMissing = false } = {}) {
-  if (typeof input !== "string") return { value: input, missing: [] }
+export function expandConfigValue(input: unknown, env: NodeJS.ProcessEnv = process.env, { failOnMissing = false }: { failOnMissing?: boolean } = {}): { value: string | undefined; missing: string[] } {
+  if (typeof input !== "string") return { value: input === undefined ? undefined : String(input), missing: [] }
   const missing = []
   let out = ""
   let i = 0
@@ -635,7 +645,7 @@ export function expandConfigValue(input, env = process.env, { failOnMissing = fa
 /**
  * Expand ~ and resolve a path against a base directory.
  */
-export function resolveUserPath(input, { cwd, env = process.env } = {}) {
+export function resolveUserPath(input: string, { cwd, env = process.env }: { cwd?: string; env?: NodeJS.ProcessEnv } = {}): string {
   let value = input
   if (value === "~" || value.startsWith("~/") || value.startsWith("~\\")) {
     value = path.join(env.HOME || os.homedir(), value.slice(1))

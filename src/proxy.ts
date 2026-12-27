@@ -18,17 +18,52 @@ import https from "node:https"
 import net from "node:net"
 import tls from "node:tls"
 import dns from "node:dns/promises"
+import type { Duplex } from "node:stream"
+import type { EffectiveNetworkPolicy, ProxyConfig } from "./types.ts"
 
-function stripBrackets(host) {
+export interface HostRule {
+  type: "any" | "wildcard" | "ip" | "cidr" | "invalid" | "domain"
+  raw: string
+  suffix?: string
+  address?: string
+  host?: string
+  prefix?: number
+  blockList?: net.BlockList
+}
+
+export interface DestinationDecision {
+  allowed: boolean
+  reason?: string
+  addresses: string[]
+}
+
+export interface UpstreamProxy {
+  protocol: string
+  hostname: string
+  port: number
+  username?: string
+  password?: string
+}
+
+export interface SandboxProxy {
+  url: string
+  port: number
+  server: http.Server
+  close: () => void
+}
+
+type ResolveHost = (host: string) => Promise<string[]>
+
+function stripBrackets(host: string): string {
   if (host.startsWith("[") && host.endsWith("]")) return host.slice(1, -1)
   return host
 }
 
-function normalizeHost(host) {
+function normalizeHost(host: unknown): string {
   return stripBrackets(String(host || "").trim().toLowerCase()).replace(/\.$/, "")
 }
 
-function normalizeAddress(ip) {
+function normalizeAddress(ip: unknown): string {
   const value = stripBrackets(String(ip || "").trim().toLowerCase())
   if (value.startsWith("::ffff:")) {
     const rest = value.slice("::ffff:".length)
@@ -37,14 +72,14 @@ function normalizeAddress(ip) {
   return value
 }
 
-export function parseHostRule(rule) {
+export function parseHostRule(rule: string): HostRule {
   const value = normalizeHost(rule)
   if (value === "*") return { type: "any", raw: rule }
   if (value.startsWith("*.")) return { type: "wildcard", suffix: value.slice(2), raw: rule }
   if (net.isIP(value)) return { type: "ip", address: value, raw: rule }
   if (value.includes("/")) {
     const [address, prefixText] = value.split("/")
-    const family = net.isIP(address)
+    const family = net.isIP(address ?? "")
     const prefix = Number(prefixText)
     if (!family || !Number.isInteger(prefix)) return { type: "invalid", raw: rule }
     if ((family === 4 && (prefix < 0 || prefix > 32)) || (family === 6 && (prefix < 0 || prefix > 128))) {
@@ -52,7 +87,7 @@ export function parseHostRule(rule) {
     }
     const blockList = new net.BlockList()
     try {
-      blockList.addSubnet(address, prefix, family === 6 ? "ipv6" : "ipv4")
+      blockList.addSubnet(address!, prefix, family === 6 ? "ipv6" : "ipv4")
     } catch {
       return { type: "invalid", raw: rule }
     }
@@ -61,7 +96,7 @@ export function parseHostRule(rule) {
   return { type: "domain", host: value, raw: rule }
 }
 
-function matchesHostnamePattern(rule, host, includeSubdomains) {
+function matchesHostnamePattern(rule: HostRule, host: string, includeSubdomains: boolean): boolean {
   if (rule.type === "any") return true
   if (rule.type === "wildcard") return host.endsWith("." + rule.suffix)
   if (rule.type === "domain") {
@@ -70,14 +105,14 @@ function matchesHostnamePattern(rule, host, includeSubdomains) {
   return false
 }
 
-function matchesAddressRule(rule, address) {
+function matchesAddressRule(rule: HostRule, address: string): boolean {
   const normalized = normalizeAddress(address)
   const family = net.isIP(normalized)
   if (!family) return false
   if (rule.type === "ip") return normalizeAddress(rule.address) === normalized
   if (rule.type === "cidr") {
     try {
-      return rule.blockList.check(normalized, family === 6 ? "ipv6" : "ipv4")
+      return rule.blockList!.check(normalized, family === 6 ? "ipv6" : "ipv4")
     } catch {
       return false
     }
@@ -85,11 +120,11 @@ function matchesAddressRule(rule, address) {
   return false
 }
 
-function isAddressRule(rule) {
+function isAddressRule(rule: HostRule): boolean {
   return rule.type === "ip" || rule.type === "cidr"
 }
 
-function isLoopbackAddress(address) {
+function isLoopbackAddress(address: string): boolean {
   const value = normalizeAddress(address)
   const family = net.isIP(value)
   if (family === 4) return value.startsWith("127.") || value === "0.0.0.0"
@@ -99,11 +134,11 @@ function isLoopbackAddress(address) {
   return false
 }
 
-function isPrivateAddress(address) {
+function isPrivateAddress(address: string): boolean {
   const value = normalizeAddress(address)
   const family = net.isIP(value)
   if (family === 4) {
-    const [a, b] = value.split(".").map(Number)
+    const [a = 0, b = 0] = value.split(".").map(Number)
     if (a === 10) return true
     if (a === 172 && b >= 16 && b <= 31) return true
     if (a === 192 && b === 168) return true
@@ -119,13 +154,13 @@ function isPrivateAddress(address) {
   return false
 }
 
-function isLoopbackHost(host) {
+function isLoopbackHost(host: string): boolean {
   const value = normalizeHost(host)
   if (value === "localhost" || value.endsWith(".localhost")) return true
   return net.isIP(value) ? isLoopbackAddress(value) : false
 }
 
-async function resolveHost(host) {
+async function resolveHost(host: string): Promise<string[]> {
   const value = normalizeHost(host)
   if (net.isIP(value)) return [value]
   const results = await dns.lookup(value, { all: true, verbatim: true })
@@ -134,10 +169,12 @@ async function resolveHost(host) {
 
 /**
  * Decide whether a destination is permitted by the network policy.
- *
- * @returns {Promise<{ allowed: boolean, reason?: string, addresses: string[] }>}
  */
-export async function evaluateDestination(network, host, { resolve = resolveHost } = {}) {
+export async function evaluateDestination(
+  network: Pick<EffectiveNetworkPolicy, "allowedHosts" | "blockedHosts" | "allowOutbound" | "allowLocalNetwork">,
+  host: string,
+  { resolve = resolveHost }: { resolve?: ResolveHost } = {},
+): Promise<DestinationDecision> {
   const normalizedHost = normalizeHost(host)
   const allowedRules = (network.allowedHosts ?? []).map(parseHostRule)
   const blockedRules = (network.blockedHosts ?? []).map(parseHostRule)
@@ -152,7 +189,7 @@ export async function evaluateDestination(network, host, { resolve = resolveHost
     }
   }
 
-  let addresses = []
+  let addresses: string[] = []
   if (net.isIP(normalizedHost)) {
     addresses = [normalizedHost]
   } else {
@@ -215,7 +252,7 @@ export async function evaluateDestination(network, host, { resolve = resolveHost
   return { allowed: true, addresses }
 }
 
-function makeUpstream(networkProxy) {
+function makeUpstream(networkProxy?: ProxyConfig): UpstreamProxy | undefined {
   if (!networkProxy || !networkProxy.url) return undefined
   const parsed = new URL(networkProxy.url)
   return {
@@ -227,13 +264,13 @@ function makeUpstream(networkProxy) {
   }
 }
 
-function proxyAuthorizationHeader(upstream) {
+function proxyAuthorizationHeader(upstream?: UpstreamProxy): string | undefined {
   if (!upstream || !upstream.username) return undefined
   const token = Buffer.from(`${upstream.username}:${upstream.password ?? ""}`).toString("base64")
   return `Basic ${token}`
 }
 
-function parseConnectTarget(authority) {
+function parseConnectTarget(authority: string): { host: string; port: number } {
   const value = authority.trim()
   if (value.startsWith("[")) {
     const end = value.indexOf("]")
@@ -246,17 +283,27 @@ function parseConnectTarget(authority) {
   return { host: value.slice(0, idx), port: Number(value.slice(idx + 1)) || 443 }
 }
 
-function responseText(status, reason, message) {
+function responseText(status: number, reason: string, message: string): string {
   return `HTTP/1.1 ${status} ${reason}\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\nContent-Length: ${Buffer.byteLength(message)}\r\n\r\n${message}`
 }
 
-function upstreamCaOption(caCertificates) {
+function upstreamCaOption(caCertificates: string[]): { ca?: string[] } {
   if (!caCertificates || caCertificates.length === 0) return {}
   return { ca: [...tls.rootCertificates, ...caCertificates] }
 }
 
-function openUpstreamTunnel({ upstream, host, port, caCertificates }) {
-  return new Promise((resolve, reject) => {
+function openUpstreamTunnel({
+  upstream,
+  host,
+  port,
+  caCertificates,
+}: {
+  upstream: UpstreamProxy
+  host: string
+  port: number
+  caCertificates: string[]
+}): Promise<net.Socket> {
+  return new Promise<net.Socket>((resolve, reject) => {
     const requester = upstream.protocol === "https:" ? https.request : http.request
     const auth = proxyAuthorizationHeader(upstream)
     const request = requester({
@@ -286,22 +333,25 @@ function openUpstreamTunnel({ upstream, host, port, caCertificates }) {
 
 /**
  * Start the local filtering proxy on 127.0.0.1:0.
- *
- * @param {object} params
- * @param {object} params.network
- * @param {string[]} [params.caCertificates] extra upstream CA PEM strings
- * @param {(message: string) => void} [params.log]
  */
-export async function startSandboxProxy({ network, caCertificates = [], log = () => {} }) {
+export async function startSandboxProxy({
+  network,
+  caCertificates = [],
+  log = () => {},
+}: {
+  network: EffectiveNetworkPolicy
+  caCertificates?: string[]
+  log?: (message: string) => void
+}): Promise<SandboxProxy> {
   const upstream = makeUpstream(network.proxy)
   // Copilot: the remote proxy applies only while Allow outbound connections is on.
   const activeUpstream = network.allowOutbound !== false ? upstream : undefined
-  const sockets = new Set()
+  const sockets = new Set<Duplex>()
   let closed = false
 
-  const handleConnect = (request, clientSocket, head) => {
+  const handleConnect = (request: http.IncomingMessage, clientSocket: Duplex, head: Buffer) => {
     const { host, port } = parseConnectTarget(request.url || "")
-    const fail = (status, reason, message) => {
+    const fail = (status: number, reason: string, message: string) => {
       log(`sandbox proxy blocked connection to ${host}:${port}: ${message}`)
       if (!clientSocket.destroyed) clientSocket.end(responseText(status, reason, message + "\n"))
     }
@@ -336,7 +386,8 @@ export async function startSandboxProxy({ network, caCertificates = [], log = ()
                 clientSocket.on("error", destroyBoth)
               })
               .catch((error) => {
-                fail(502, "Bad Gateway", `Upstream proxy error: ${error.message}`)
+                const message = error instanceof Error ? error.message : String(error)
+                fail(502, "Bad Gateway", `Upstream proxy error: ${message}`)
               })
           }
           return
@@ -368,21 +419,22 @@ export async function startSandboxProxy({ network, caCertificates = [], log = ()
         clientSocket.on("error", destroyBoth)
       })
       .catch((error) => {
-        fail(500, "Internal Server Error", `Sandbox proxy error: ${error.message}`)
+        const message = error instanceof Error ? error.message : String(error)
+        fail(500, "Internal Server Error", `Sandbox proxy error: ${message}`)
       })
   }
 
   const server = http.createServer((request, response) => {
     let target
     try {
-      target = new URL(request.url)
+      target = new URL(request.url ?? "")
     } catch {
       const hostHeader = request.headers.host || ""
-      target = new URL(`http://${hostHeader}${request.url}`)
+      target = new URL(`http://${hostHeader}${request.url ?? ""}`)
     }
     const host = target.hostname
     const port = Number(target.port || (target.protocol === "https:" ? 443 : 80))
-    const deny = (status, message) => {
+    const deny = (status: number, message: string) => {
       log(`sandbox proxy blocked connection to ${host}:${port}: ${message}`)
       response.writeHead(status, { "content-type": "text/plain; charset=utf-8", connection: "close" })
       response.end(message + "\n")
@@ -446,7 +498,10 @@ export async function startSandboxProxy({ network, caCertificates = [], log = ()
         })
         request.pipe(proxyRequest)
       })
-      .catch((error) => deny(500, `Sandbox proxy error: ${error.message}`))
+      .catch((error) => {
+        const message = error instanceof Error ? error.message : String(error)
+        deny(500, `Sandbox proxy error: ${message}`)
+      })
   })
 
   server.on("connect", (request, socket, head) => {
@@ -459,7 +514,7 @@ export async function startSandboxProxy({ network, caCertificates = [], log = ()
     socket.on("close", () => sockets.delete(socket))
   })
 
-  await new Promise((resolve, reject) => {
+  await new Promise<void>((resolve, reject) => {
     server.once("error", reject)
     server.listen(0, "127.0.0.1", () => resolve())
   })

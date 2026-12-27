@@ -9,10 +9,39 @@ import fs from "node:fs"
 import path from "node:path"
 import os from "node:os"
 import { fileURLToPath } from "node:url"
-import { LINUX_SYSTEM_READONLY_PATHS, platformKey } from "./policy.js"
-import { blockedCommandReminder } from "./reminders.js"
+import { LINUX_SYSTEM_READONLY_PATHS, platformKey } from "./policy.ts"
+import { blockedCommandReminder } from "./reminders.ts"
+import type { EffectivePolicy } from "./types.ts"
 
-function normalizeForCompare(p, platform) {
+export type PathAccess = "read" | "write"
+
+export interface PathGrant {
+  path: string
+  access: "readwrite" | "readonly"
+}
+
+export interface PathAccessResult {
+  allowed: boolean
+  reason?: string
+  grant?: PathGrant
+  path?: string
+  checkedPath?: string
+}
+
+export interface PathAccessOptions {
+  cwd?: string
+  platform?: NodeJS.Platform
+  env?: NodeJS.ProcessEnv
+}
+
+export interface ExtractedToolPath {
+  path: string
+  access: PathAccess
+}
+
+type PolicyLike = Pick<EffectivePolicy, "filesystem"> & { cwd?: string }
+
+function normalizeForCompare(p: string, platform: NodeJS.Platform): string {
   const normalized = path.normalize(path.resolve(p))
   const noTrailing = normalized.length > 1 && (normalized.endsWith(path.sep) || (platform === "win32" && normalized.endsWith("/")))
     ? normalized.replace(/[\\/]+$/, "")
@@ -20,7 +49,7 @@ function normalizeForCompare(p, platform) {
   return platform === "win32" ? noTrailing.toLowerCase() : noTrailing
 }
 
-function isUnder(target, base, platform) {
+function isUnder(target: string, base: string, platform: NodeJS.Platform): boolean {
   const t = normalizeForCompare(target, platform)
   const b = normalizeForCompare(base, platform)
   if (t === b) return true
@@ -28,7 +57,7 @@ function isUnder(target, base, platform) {
   return t.startsWith(b + (platform === "win32" ? "\\" : "/")) || t.startsWith(b + "/") || (platform === "win32" && t.startsWith(b + "\\"))
 }
 
-function resolveRealTarget(target) {
+function resolveRealTarget(target: string): string | undefined {
   try {
     return fs.realpathSync(target)
   } catch {
@@ -50,7 +79,7 @@ function resolveRealTarget(target) {
   }
 }
 
-function systemReadonlyRoots(platform) {
+function systemReadonlyRoots(platform: NodeJS.Platform): readonly string[] {
   if (platform === "win32") return []
   if (platform === "darwin") {
     return ["/System", "/Library", "/usr", "/bin", "/sbin", "/etc", "/private/etc", "/dev", "/proc"]
@@ -60,17 +89,20 @@ function systemReadonlyRoots(platform) {
 
 /**
  * Evaluate one resolved path against one resolved policy.
- *
- * @returns {{ allowed: boolean, reason?: string, grant?: { path: string, access: string } }}
  */
-function evaluateOne(filesystem, target, access, platform) {
+function evaluateOne(
+  filesystem: EffectivePolicy["filesystem"],
+  target: string,
+  access: PathAccess,
+  platform: NodeJS.Platform,
+): PathAccessResult {
   for (const denied of filesystem.deniedPaths ?? []) {
     if (isUnder(target, denied, platform)) {
       return { allowed: false, reason: `path is denied by sandbox policy (${denied})` }
     }
   }
 
-  let bestGrant
+  let bestGrant: PathGrant | undefined
   for (const grant of filesystem.readwritePaths ?? []) {
     if (!isUnder(target, grant, platform)) continue
     if (!bestGrant || grant.length > bestGrant.path.length) bestGrant = { path: grant, access: "readwrite" }
@@ -97,13 +129,13 @@ function evaluateOne(filesystem, target, access, platform) {
 
 /**
  * Check a single path against the resolved policy.
- *
- * @param {object} policy resolved effective policy (see policy.js)
- * @param {string} target path to check (relative paths resolve against cwd)
- * @param {"read"|"write"} access
- * @param {{ cwd?: string, platform?: string, env?: object }} [options]
  */
-export function checkPathAccess(policy, target, access, { cwd, platform = process.platform, env = process.env } = {}) {
+export function checkPathAccess(
+  policy: PolicyLike,
+  target: string,
+  access: PathAccess,
+  { cwd, platform = process.platform, env = process.env }: PathAccessOptions = {},
+): PathAccessResult {
   if (typeof target !== "string" || target.length === 0) {
     return { allowed: true }
   }
@@ -134,18 +166,14 @@ export function checkPathAccess(policy, target, access, { cwd, platform = proces
   return { allowed: true, path: resolved }
 }
 
-function normalizeToolName(tool) {
+function normalizeToolName(tool: unknown): string {
   if (typeof tool !== "string") return ""
   const parts = tool.split(/[./:]/)
-  return parts[parts.length - 1].toLowerCase()
+  return (parts[parts.length - 1] ?? "").toLowerCase()
 }
 
-function collectString(value, out) {
-  if (typeof value === "string" && value.trim()) out.push(value.trim())
-}
-
-function parsePatchPaths(text) {
-  const plans = []
+function parsePatchPaths(text: unknown): ExtractedToolPath[] {
+  const plans: ExtractedToolPath[] = []
   if (typeof text !== "string") return plans
   for (const line of text.split(/\r?\n/)) {
     let match = /^\*\*\* (?:Add|Update|Delete) File:\s*(.+?)\s*$/.exec(line)
@@ -168,29 +196,33 @@ function parsePatchPaths(text) {
 
 /**
  * Extract the paths a tool call will read or write.
- * @returns {Array<{ path: string, access: "read"|"write" }>}
  */
-export function extractToolPaths(tool, input, { cwd } = {}) {
+export function extractToolPaths(
+  tool: unknown,
+  input: unknown,
+  { cwd }: { cwd?: string } = {},
+): ExtractedToolPath[] {
   const name = normalizeToolName(tool)
   if (!input || typeof input !== "object") return []
-  const out = []
+  const obj = input as Record<string, unknown>
+  const out: ExtractedToolPath[] = []
 
   if (name === "read") {
-    const p = input.filePath ?? input.path ?? input.file
+    const p = obj.filePath ?? obj.path ?? obj.file
     if (typeof p === "string") out.push({ path: p, access: "read" })
     return out
   }
   if (name === "write" || name === "edit") {
-    const p = input.filePath ?? input.path ?? input.file
+    const p = obj.filePath ?? obj.path ?? obj.file
     if (typeof p === "string") out.push({ path: p, access: "write" })
     return out
   }
   if (name === "patch") {
-    const text = input.patchText ?? input.patch ?? input.text ?? input.input
+    const text = obj.patchText ?? obj.patch ?? obj.text ?? obj.input
     return parsePatchPaths(text)
   }
   if (name === "glob" || name === "grep") {
-    const p = input.path ?? input.directory ?? input.filePath
+    const p = obj.path ?? obj.directory ?? obj.filePath
     if (typeof p === "string") out.push({ path: p, access: "read" })
     else if (cwd) out.push({ path: cwd, access: "read" })
     // With no path, these tools default to the current working directory.
@@ -202,7 +234,12 @@ export function extractToolPaths(tool, input, { cwd } = {}) {
 /**
  * Throws when any path a tool call touches violates the policy.
  */
-export function enforceToolPaths(policy, tool, input, { cwd, platform = process.platform, env = process.env } = {}) {
+export function enforceToolPaths(
+  policy: PolicyLike,
+  tool: string,
+  input: unknown,
+  { cwd, platform = process.platform, env = process.env }: PathAccessOptions = {},
+): ExtractedToolPath[] {
   const paths = extractToolPaths(tool, input, { cwd })
   for (const entry of paths) {
     const result = checkPathAccess(policy, entry.path, entry.access, { cwd, platform, env })

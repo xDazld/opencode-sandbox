@@ -1,10 +1,26 @@
 import assert from "node:assert/strict"
 import http from "node:http"
 import net from "node:net"
-import test from "node:test"
-import { evaluateDestination, parseHostRule, startSandboxProxy } from "../src/proxy.js"
+import { afterEach, test } from "bun:test"
+import { evaluateDestination, parseHostRule, startSandboxProxy } from "../src/proxy.ts"
+import type { EffectiveNetworkPolicy } from "../src/types.ts"
 
-const baseNetwork = { allowOutbound: true, allowLocalNetwork: true, allowedHosts: [], blockedHosts: [] }
+const cleanups: Array<() => void | Promise<void>> = []
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const cleanup = cleanups.pop()
+    if (cleanup) await cleanup()
+  }
+})
+
+const baseNetwork: EffectiveNetworkPolicy = {
+  allowOutbound: true,
+  allowLocalNetwork: true,
+  allowedHosts: [],
+  blockedHosts: [],
+  extraCaCertificates: [],
+  useLocalProxy: false,
+}
 
 test("evaluateDestination enforces allowOutbound / allowLocalNetwork", async () => {
   const resolvePublic = async () => ["93.184.216.34"]
@@ -13,13 +29,13 @@ test("evaluateDestination enforces allowOutbound / allowLocalNetwork", async () 
 
   result = await evaluateDestination({ ...baseNetwork, allowOutbound: false }, "example.com", { resolve: resolvePublic })
   assert.equal(result.allowed, false)
-  assert.match(result.reason, /outbound network access is disabled/)
+  assert.match(result.reason ?? "", /outbound network access is disabled/)
 
   result = await evaluateDestination({ ...baseNetwork, allowLocalNetwork: false }, "localhost", {
     resolve: async () => ["127.0.0.1"],
   })
   assert.equal(result.allowed, false)
-  assert.match(result.reason, /allowLocalNetwork/)
+  assert.match(result.reason ?? "", /allowLocalNetwork/)
 
   result = await evaluateDestination({ ...baseNetwork, allowLocalNetwork: false, allowOutbound: false }, "127.0.0.1", {
     resolve: async () => ["127.0.0.1"],
@@ -43,7 +59,7 @@ test("evaluateDestination enforces allowOutbound / allowLocalNetwork", async () 
     { resolve: async () => ["10.1.2.3"] },
   )
   assert.equal(result.allowed, false)
-  assert.match(result.reason, /private network access is disabled/)
+  assert.match(result.reason ?? "", /private network access is disabled/)
 })
 
 test("blockedHosts denies domains and subdomains before DNS resolution", async () => {
@@ -57,7 +73,7 @@ test("blockedHosts denies domains and subdomains before DNS resolution", async (
   })
   assert.equal(result.allowed, false)
   assert.equal(called, false)
-  assert.match(result.reason, /blockedHosts rule "evil\.example\.com"/)
+  assert.match(result.reason ?? "", /blockedHosts rule "evil\.example\.com"/)
 
   result = await evaluateDestination(network, "sub.evil.example.com", { resolve: async () => ["93.184.216.34"] })
   assert.equal(result.allowed, false)
@@ -78,7 +94,7 @@ test("allowedHosts supports exact names, strict wildcards, IPs and CIDRs and ove
     ...baseNetwork,
     allowedHosts: ["example.com", "*.github.com", "10.0.0.0/8"],
   }
-  const check = (host, addresses) => evaluateDestination(network, host, { resolve: async () => addresses })
+  const check = (host: string, addresses: string[]) => evaluateDestination(network, host, { resolve: async () => addresses })
 
   assert.equal((await check("example.com", ["93.184.216.34"])).allowed, true)
   assert.equal((await check("api.example.com", ["93.184.216.34"])).allowed, false)
@@ -114,17 +130,28 @@ test("parseHostRule parses hostnames, wildcards, IPs and CIDRs", () => {
   assert.equal(parseHostRule("not/a/cidr").type, "invalid")
 })
 
-function startTarget(t, handler) {
+function startTarget(handler: http.RequestListener): Promise<{ server: http.Server; port: number }> {
   return new Promise((resolve) => {
     const server = http.createServer(handler)
     server.listen(0, "127.0.0.1", () => {
-      t.after(() => server.close())
-      resolve({ server, port: server.address().port })
+      cleanups.push(() => {
+        server.close()
+      })
+      const address = server.address()
+      resolve({ server, port: typeof address === "object" && address ? address.port : 0 })
     })
   })
 }
 
-function proxyHttpRequest({ proxy, url, headers = {} }) {
+function proxyHttpRequest({
+  proxy,
+  url,
+  headers = {},
+}: {
+  proxy: { port: number }
+  url: string
+  headers?: Record<string, string>
+}): Promise<{ status: number | undefined; body: string }> {
   return new Promise((resolve, reject) => {
     const req = http.request(
       {
@@ -146,15 +173,15 @@ function proxyHttpRequest({ proxy, url, headers = {} }) {
   })
 }
 
-test("sandbox proxy forwards allowed HTTP requests and blocks others", async (t) => {
-  const target = await startTarget(t, (req, res) => {
+test("sandbox proxy forwards allowed HTTP requests and blocks others", async () => {
+  const target = await startTarget((req, res) => {
     res.writeHead(200, { "content-type": "text/plain" })
     res.end(`TARGET-OK:${req.url}`)
   })
   const proxy = await startSandboxProxy({
     network: { ...baseNetwork, allowedHosts: ["127.0.0.1"] },
   })
-  t.after(() => proxy.close())
+  cleanups.push(() => proxy.close())
 
   const ok = await proxyHttpRequest({ proxy, url: `http://127.0.0.1:${target.port}/hello` })
   assert.equal(ok.status, 200)
@@ -163,7 +190,7 @@ test("sandbox proxy forwards allowed HTTP requests and blocks others", async (t)
   const blockedProxy = await startSandboxProxy({
     network: { ...baseNetwork, allowedHosts: ["example.com"] },
   })
-  t.after(() => blockedProxy.close())
+  cleanups.push(() => blockedProxy.close())
   // 127.0.0.2 is loopback but not one of the auto-added localhost entries.
   const blocked = await proxyHttpRequest({ proxy: blockedProxy, url: `http://127.0.0.2:${target.port}/hello` })
   assert.equal(blocked.status, 403)
@@ -172,22 +199,25 @@ test("sandbox proxy forwards allowed HTTP requests and blocks others", async (t)
   const deniedProxy = await startSandboxProxy({
     network: { ...baseNetwork, blockedHosts: ["127.0.0.1"] },
   })
-  t.after(() => deniedProxy.close())
+  cleanups.push(() => deniedProxy.close())
   const denied = await proxyHttpRequest({ proxy: deniedProxy, url: `http://127.0.0.1:${target.port}/hello` })
   assert.equal(denied.status, 403)
   assert.match(denied.body, /blockedHosts/)
 })
 
-test("sandbox proxy chains HTTP requests through an upstream proxy with credentials", async (t) => {
-  const received = []
+test("sandbox proxy chains HTTP requests through an upstream proxy with credentials", async () => {
+  const received: Array<{ url?: string; authorization?: string }> = []
   const upstream = http.createServer((req, res) => {
     received.push({ url: req.url, authorization: req.headers["proxy-authorization"] })
     res.writeHead(200, { "content-type": "text/plain" })
     res.end("UPSTREAM-OK")
   })
-  await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve))
-  t.after(() => upstream.close())
-  const upstreamPort = upstream.address().port
+  await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", () => resolve()))
+  cleanups.push(() => {
+    upstream.close()
+  })
+  const upstreamAddress = upstream.address()
+  const upstreamPort = typeof upstreamAddress === "object" && upstreamAddress ? upstreamAddress.port : 0
 
   const proxy = await startSandboxProxy({
     network: {
@@ -195,7 +225,7 @@ test("sandbox proxy chains HTTP requests through an upstream proxy with credenti
       proxy: { url: `http://127.0.0.1:${upstreamPort}`, username: "u", password: "p" },
     },
   })
-  t.after(() => proxy.close())
+  cleanups.push(() => proxy.close())
 
   const response = await proxyHttpRequest({ proxy, url: "http://127.0.0.1:12345/abc?x=1" })
   assert.equal(response.status, 200)
@@ -205,7 +235,7 @@ test("sandbox proxy chains HTTP requests through an upstream proxy with credenti
   assert.equal(received[0].authorization, `Basic ${Buffer.from("u:p").toString("base64")}`)
 
   // Copilot: the remote proxy stays inactive while outbound connections are off.
-  const target = await startTarget(t, (req, res) => {
+  const target = await startTarget((req, res) => {
     res.writeHead(200)
     res.end("DIRECT-TARGET")
   })
@@ -216,30 +246,33 @@ test("sandbox proxy chains HTTP requests through an upstream proxy with credenti
       proxy: { url: `http://127.0.0.1:${upstreamPort}`, username: "u", password: "p" },
     },
   })
-  t.after(() => outboundOff.close())
+  cleanups.push(() => outboundOff.close())
   const direct = await proxyHttpRequest({ proxy: outboundOff, url: `http://127.0.0.1:${target.port}/direct` })
   assert.equal(direct.status, 200)
   assert.equal(direct.body, "DIRECT-TARGET")
   assert.equal(received.length, 1)
 })
 
-test("sandbox proxy tunnels allowed CONNECT requests and rejects denied ones", async (t) => {
+test("sandbox proxy tunnels allowed CONNECT requests and rejects denied ones", async () => {
   const targetServer = net.createServer((socket) => {
     socket.on("data", () => {
       socket.write("TUNNEL-OK")
       socket.end()
     })
   })
-  await new Promise((resolve) => targetServer.listen(0, "127.0.0.1", resolve))
-  t.after(() => targetServer.close())
-  const targetPort = targetServer.address().port
+  await new Promise<void>((resolve) => targetServer.listen(0, "127.0.0.1", () => resolve()))
+  cleanups.push(() => {
+    targetServer.close()
+  })
+  const targetAddress = targetServer.address()
+  const targetPort = typeof targetAddress === "object" && targetAddress ? targetAddress.port : 0
 
   const proxy = await startSandboxProxy({
     network: { ...baseNetwork, allowedHosts: ["127.0.0.1"] },
   })
-  t.after(() => proxy.close())
+  cleanups.push(() => proxy.close())
 
-  const response = await new Promise((resolve, reject) => {
+  const response = await new Promise<string>((resolve, reject) => {
     const socket = net.connect(proxy.port, "127.0.0.1", () => {
       socket.write(`CONNECT 127.0.0.1:${targetPort} HTTP/1.1\r\nHost: 127.0.0.1:${targetPort}\r\n\r\n`)
     })
@@ -262,8 +295,8 @@ test("sandbox proxy tunnels allowed CONNECT requests and rejects denied ones", a
   const blockedProxy = await startSandboxProxy({
     network: { ...baseNetwork, blockedHosts: ["127.0.0.1"] },
   })
-  t.after(() => blockedProxy.close())
-  const blocked = await new Promise((resolve, reject) => {
+  cleanups.push(() => blockedProxy.close())
+  const blocked = await new Promise<string>((resolve, reject) => {
     const socket = net.connect(blockedProxy.port, "127.0.0.1", () => {
       socket.write(`CONNECT 127.0.0.1:${targetPort} HTTP/1.1\r\nHost: 127.0.0.1:${targetPort}\r\n\r\n`)
     })

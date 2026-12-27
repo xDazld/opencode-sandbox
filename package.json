@@ -3,24 +3,29 @@
   "version": "0.1.0",
   "description": "GitHub Copilot-style local sandboxing for OpenCode, powered by Microsoft eXecution Containers (MXC)",
   "type": "module",
-  "main": "./src/index.js",
+  "main": "./src/index.ts",
   "exports": {
-    ".": "./src/index.js",
-    "./tui": "./src/tui.js",
+    ".": "./src/index.ts",
+    "./tui": "./src/tui.ts",
     "./package.json": "./package.json"
   },
   "bin": {
-    "opencode-sandbox": "./src/cli.js"
+    "opencode-sandbox": "./src/cli.ts"
   },
   "files": [
     "src",
     "README.md"
   ],
+  "engines": {
+    "bun": ">=1.5.0"
+  },
   "scripts": {
-    "test": "node --test test/*.test.js",
-    "test:integration": "node --test test/mxc-integration.test.js test/proxy.test.js",
-    "policy": "node src/cli.js policy",
-    "status": "node src/cli.js status"
+    "test": "bun test",
+    "test:integration": "bun test test/mxc-integration.test.ts test/proxy.test.ts",
+    "typecheck": "tsc --noEmit",
+    "check": "bun run typecheck && bun test",
+    "policy": "bun run src/cli.ts policy",
+    "status": "bun run src/cli.ts status"
   },
   "keywords": [
     "opencode",
@@ -33,5 +38,10 @@
   "dependencies": {
     "@microsoft/mxc-sdk": "^0.8.0",
     "@opencode/plugin": "^2.6.7"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.5.0",
+    "@types/node": "^26.6.12",
+    "typescript": "^7.1.2"
   }
 }

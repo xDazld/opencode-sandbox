@@ -8,6 +8,28 @@ const SANDBOX_ACTIVE_PREFIX = "<sandbox is active"
 
 export const SANDBOX_SYSTEM_MARKER = "opencode-sandbox: sandbox-active"
 
+export type FailureKind = "network-host" | "network" | "denied" | "suspected" | "no-fingerprint"
+
+export interface SandboxFailureClassification {
+  kind: FailureKind
+  host?: string
+  exitCode?: number
+}
+
+export interface ShellToolEventLike {
+  tool?: string
+  status?: string
+  input?: unknown
+  result?: {
+    content?: string | Array<{ type?: string; text?: string }>
+    metadata?: Record<string, any>
+    output?: Record<string, any>
+    [key: string]: any
+  } | null
+  error?: { message?: string; [key: string]: any } | null
+  [key: string]: any
+}
+
 export const BLOCKED_COMMAND_REMINDER =
   "<sandbox is active and blocked this command. Do not attempt workarounds (alternative paths, retries, fallback tools). " +
   "If this command needs broader access, ask the user to update their sandbox policy, naming the path or host it blocked; " +
@@ -32,11 +54,11 @@ export const NO_FINGERPRINT_REMINDER =
   "<sandbox is active and this command failed without a recognised denial fingerprint, so the failure may or may not be policy-related. " +
   "Do not retry or attempt workarounds. If the failure is unexpected, ask the user to review their sandbox policy.>"
 
-export function blockedCommandReminder() {
+export function blockedCommandReminder(): string {
   return BLOCKED_COMMAND_REMINDER
 }
 
-export function networkBlockedReminder(host) {
+export function networkBlockedReminder(host?: string): string {
   if (!host) return NETWORK_BLOCKED_REMINDER
   return (
     `<sandbox is active and blocked outbound access to ${host}. Do not attempt workarounds. ` +
@@ -50,7 +72,7 @@ export function networkBlockedReminder(host) {
   )
 }
 
-export function buildSystemReminder() {
+export function buildSystemReminder(): string {
   return [
     SANDBOX_SYSTEM_MARKER,
     "<sandbox is active>",
@@ -62,7 +84,7 @@ export function buildSystemReminder() {
   ].join("\n")
 }
 
-function resultContentText(result) {
+function resultContentText(result: ShellToolEventLike["result"]): string {
   if (!result) return ""
   if (typeof result.content === "string") return result.content
   if (Array.isArray(result.content)) {
@@ -73,7 +95,7 @@ function resultContentText(result) {
   return ""
 }
 
-function resultExitCode(result) {
+function resultExitCode(result: ShellToolEventLike["result"]): number | undefined {
   if (!result) return undefined
   const candidates = [
     result.metadata?.exitCode,
@@ -136,7 +158,7 @@ const AMBIGUOUS_PATTERNS = [
   /SSL_connect|SSL_ERROR/i,
 ]
 
-function extractNetworkHost(text) {
+function extractNetworkHost(text: string): string | undefined {
   for (const pattern of NETWORK_HOST_PATTERNS) {
     const match = pattern.exec(text)
     if (match && match[1]) {
@@ -147,7 +169,7 @@ function extractNetworkHost(text) {
   return undefined
 }
 
-function looksLikeFailure(text) {
+function looksLikeFailure(text: string): boolean {
   return (
     /(?:exit code|exited with code)[:\s]+[1-9]\d*/i.test(text) ||
     /exitCode["']?\s*[:=]\s*["']?[1-9]\d*/i.test(text) ||
@@ -163,7 +185,9 @@ function looksLikeFailure(text) {
  * @returns {{ kind: "network-host" | "network" | "denied" | "suspected" | "no-fingerprint",
  *             host?: string, exitCode?: number } | undefined}
  */
-export function classifySandboxFailure(event) {
+export function classifySandboxFailure(
+  event: ShellToolEventLike | null | undefined,
+): SandboxFailureClassification | undefined {
   if (!event || event.tool !== "shell") return undefined
 
   let text = ""
@@ -197,11 +221,11 @@ export function classifySandboxFailure(event) {
   return { kind: "no-fingerprint", exitCode }
 }
 
-export function shouldAppendFailureReminder(event) {
+export function shouldAppendFailureReminder(event: ShellToolEventLike | null | undefined): boolean {
   return classifySandboxFailure(event) !== undefined
 }
 
-export function buildFailureReminder(classification) {
+export function buildFailureReminder(classification?: SandboxFailureClassification): string | undefined {
   if (!classification) return undefined
   switch (classification.kind) {
     case "network-host":
@@ -222,7 +246,7 @@ export function buildFailureReminder(classification) {
 /**
  * Append a reminder to a tool result (or error) exactly once.
  */
-export function appendToolResultReminder(event, reminder) {
+export function appendToolResultReminder(event: ShellToolEventLike, reminder: string): boolean {
   if (!event || !reminder) return false
   if (event.status === "completed") {
     const result = event.result

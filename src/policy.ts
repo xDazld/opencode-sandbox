@@ -14,7 +14,14 @@ import net from "node:net"
 import os from "node:os"
 import path from "node:path"
 import { getAvailableToolsPolicy, getTemporaryFilesPolicy } from "@microsoft/mxc-sdk"
-import { expandConfigValue, resolveUserPath } from "./config.js"
+import { expandConfigValue, resolveUserPath } from "./config.ts"
+import type {
+  EffectiveNetworkPolicy,
+  EffectivePolicy,
+  PlatformName,
+  ProxyConfig,
+  SandboxConfig,
+} from "./types.ts"
 
 export const MXC_POLICY_VERSION = "0.8.0-alpha"
 
@@ -31,15 +38,15 @@ export const LINUX_SYSTEM_READONLY_PATHS = Object.freeze([
   "/dev",
 ])
 
-export function platformKey(platform = process.platform) {
+export function platformKey(platform: NodeJS.Platform = process.platform): PlatformName {
   if (platform === "win32") return "windows"
   if (platform === "darwin") return "macos"
   return "linux"
 }
 
-function dedupePaths(paths, platform = process.platform) {
-  const seen = new Set()
-  const out = []
+function dedupePaths(paths: Iterable<unknown>, platform: NodeJS.Platform = process.platform): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
   for (const entry of paths) {
     if (typeof entry !== "string" || entry.length === 0) continue
     const key = platform === "win32" ? entry.toLowerCase() : entry
@@ -50,16 +57,16 @@ function dedupePaths(paths, platform = process.platform) {
   return out
 }
 
-function addPath(list, candidate) {
+function addPath(list: string[], candidate: unknown): void {
   if (typeof candidate === "string" && candidate.length > 0) list.push(candidate)
 }
 
-function isFilesystemRoot(p, platform = process.platform) {
+function isFilesystemRoot(p: string, platform: NodeJS.Platform = process.platform): boolean {
   const resolved = path.resolve(p)
   return resolved === path.parse(resolved).root
 }
 
-function isSystemCritical(p, platform = process.platform) {
+function isSystemCritical(p: string, platform: NodeJS.Platform = process.platform): boolean {
   const resolved = path.resolve(p)
   if (platform === "win32") {
     const windir = (process.env.WINDIR || process.env.windir || "C:\\Windows").toLowerCase()
@@ -69,7 +76,7 @@ function isSystemCritical(p, platform = process.platform) {
   return critical.some((cp) => resolved === cp || resolved.startsWith(cp + "/"))
 }
 
-function existingPath(p) {
+function existingPath(p: string): boolean {
   try {
     return fs.existsSync(p)
   } catch {
@@ -77,7 +84,7 @@ function existingPath(p) {
   }
 }
 
-function realpathIfPossible(p) {
+function realpathIfPossible(p: string): string | undefined {
   try {
     return fs.realpathSync(p)
   } catch {
@@ -85,7 +92,7 @@ function realpathIfPossible(p) {
   }
 }
 
-function statIsDirectory(p) {
+function statIsDirectory(p: string): boolean {
   try {
     return fs.statSync(p).isDirectory()
   } catch {
@@ -93,7 +100,7 @@ function statIsDirectory(p) {
   }
 }
 
-function statIsFile(p) {
+function statIsFile(p: string): boolean {
   try {
     return fs.statSync(p).isFile()
   } catch {
@@ -105,11 +112,11 @@ function statIsFile(p) {
  * Walk up from `cwd` to find a git repository.
  * @returns {{ repoRoot: string, gitDir: string } | undefined}
  */
-export function findGitRepo(cwd) {
+export function findGitRepo(cwd: string): { repoRoot: string; gitDir: string } | undefined {
   let current = path.resolve(cwd)
   while (true) {
     const dotGit = path.join(current, ".git")
-    let stat
+    let stat: fs.Stats | undefined
     try {
       stat = fs.statSync(dotGit)
     } catch {
@@ -136,7 +143,7 @@ export function findGitRepo(cwd) {
   }
 }
 
-function readGitCoreHooksPath(gitDir) {
+function readGitCoreHooksPath(gitDir: string): string | undefined {
   try {
     const text = fs.readFileSync(path.join(gitDir, "config"), "utf8")
     let inCore = false
@@ -156,7 +163,7 @@ function readGitCoreHooksPath(gitDir) {
   return undefined
 }
 
-const DEV_TOOL_ENV_VARS = Object.freeze([
+const DEV_TOOL_ENV_VARS: ReadonlyArray<{ name: string; kind: "list" | "dir" | "file" }> = Object.freeze([
   { name: "PATH", kind: "list" },
   { name: "Path", kind: "list" },
   { name: "BAZEL_VC", kind: "dir" },
@@ -190,8 +197,8 @@ const DEV_TOOL_ENV_VARS = Object.freeze([
   { name: "VIRTUAL_ENV", kind: "dir" },
 ])
 
-function discoverToolPathsFromEnv(env, platform) {
-  const readonly = []
+function discoverToolPathsFromEnv(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string[] {
+  const readonly: string[] = []
   for (const { name, kind } of DEV_TOOL_ENV_VARS) {
     const value = env[name] ?? (platform === "win32" ? env[name.toLowerCase()] : undefined)
     if (!value) continue
@@ -214,8 +221,8 @@ function discoverToolPathsFromEnv(env, platform) {
  * getAvailableToolsPolicy/getUserProfilePolicy exposes, but read from the
  * command's environment so an overridden HOME is respected).
  */
-export function discoverUserProfilePaths(env, platform = process.platform) {
-  const found = []
+export function discoverUserProfilePaths(env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): string[] {
+  const found: string[] = []
   if (platform === "win32") {
     const localAppData = env.LOCALAPPDATA
     if (localAppData) {
@@ -249,7 +256,10 @@ export function discoverUserProfilePaths(env, platform = process.platform) {
  * Secrets such as `auth.json`, `opencode.db`, `service.json` and the plugin
  * cache are deliberately NOT granted.
  */
-export function discoverOpenCodePaths(env = process.env, platform = process.platform) {
+export function discoverOpenCodePaths(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): { readonlyPaths: string[]; readwritePaths: string[] } {
   const home = env.HOME || os.homedir()
   const configHome = env.XDG_CONFIG_HOME || path.join(home, ".config")
   const dataHome = env.XDG_DATA_HOME || path.join(home, ".local", "share")
@@ -264,13 +274,13 @@ export function discoverOpenCodePaths(env = process.env, platform = process.plat
     path.join(home, ".claude", "skills"),
     path.join(home, ".agents", "skills"),
   ]
-  const readonlyPaths = []
+  const readonlyPaths: string[] = []
   for (const candidate of readonlyCandidates) {
     if (statIsDirectory(candidate) || statIsFile(candidate)) readonlyPaths.push(path.resolve(candidate))
   }
 
   const readwriteCandidates = [path.join(tempRoot, "opencode")]
-  const readwritePaths = []
+  const readwritePaths: string[] = []
   for (const candidate of readwriteCandidates) {
     if (statIsDirectory(candidate)) readwritePaths.push(path.resolve(candidate))
   }
@@ -287,7 +297,10 @@ export function discoverOpenCodePaths(env = process.env, platform = process.plat
  * create when `prepare` is true) are included, because MXC bind mounts require
  * the source path to exist.
  */
-export function discoverWritableCacheDirs(env, { prepare = false, platform = process.platform } = {}) {
+export function discoverWritableCacheDirs(
+  env: NodeJS.ProcessEnv,
+  { prepare = false, platform = process.platform }: { prepare?: boolean; platform?: NodeJS.Platform } = {},
+): string[] {
   if (platform === "win32") return []
   const home = env.HOME || os.homedir()
   const xdgCache = env.XDG_CACHE_HOME || path.join(home, ".cache")
@@ -316,7 +329,7 @@ export function discoverWritableCacheDirs(env, { prepare = false, platform = pro
     env.GOMODCACHE || path.join(goPath, "pkg", "mod"),
   ]
 
-  const found = []
+  const found: string[] = []
   for (const dir of candidates) {
     if (!dir || !path.isAbsolute(dir) || isFilesystemRoot(dir, platform)) continue
     if (!existingPath(dir) && prepare) {
@@ -331,15 +344,28 @@ export function discoverWritableCacheDirs(env, { prepare = false, platform = pro
   return dedupePaths(found, platform)
 }
 
-function collectUserPathLists(sandbox, key, platform) {
+function collectUserPathLists(
+  sandbox: SandboxConfig,
+  key: "readwritePaths" | "readonlyPaths" | "deniedPaths" | "enumeratePaths",
+  platform: PlatformName,
+): string[] {
   const fsPolicy = sandbox.userPolicy.filesystem
   const common = fsPolicy[key] ?? []
   const branch = fsPolicy.platforms?.[platform]?.[key] ?? []
   return [...common, ...branch]
 }
 
-function resolveAllowList(entries, { cwd, env, platform, notes, label }) {
-  const out = []
+function resolveAllowList(
+  entries: string[],
+  {
+    cwd,
+    env,
+    platform,
+    notes,
+    label,
+  }: { cwd: string; env: NodeJS.ProcessEnv; platform: NodeJS.Platform; notes: string[]; label: string },
+): string[] {
+  const out: string[] = []
   for (const raw of entries) {
     const expanded = expandConfigValue(raw, env, { failOnMissing: false })
     if (expanded.missing.length > 0) {
@@ -367,12 +393,15 @@ function resolveAllowList(entries, { cwd, env, platform, notes, label }) {
   return out
 }
 
-function hasGlobMagic(pattern) {
+function hasGlobMagic(pattern: string): boolean {
   return /[*?[\]{}()!]/.test(pattern)
 }
 
-function resolveDeniedList(entries, { cwd, env, platform }) {
-  const out = []
+function resolveDeniedList(
+  entries: string[],
+  { cwd, env, platform }: { cwd: string; env: NodeJS.ProcessEnv; platform: NodeJS.Platform },
+): string[] {
+  const out: string[] = []
   for (const raw of entries) {
     const expanded = expandConfigValue(raw, env, { failOnMissing: true })
     if (expanded.missing.length > 0) {
@@ -384,7 +413,7 @@ function resolveDeniedList(entries, { cwd, env, platform }) {
     if (!expanded.value) continue
     const resolved = resolveUserPath(expanded.value, { cwd, env })
     if (hasGlobMagic(resolved) && typeof fs.globSync === "function") {
-      let matches = []
+      let matches: string[] = []
       try {
         matches = fs.globSync(resolved, { cwd })
       } catch {
@@ -403,7 +432,7 @@ function resolveDeniedList(entries, { cwd, env, platform }) {
   return out
 }
 
-export function validateHostRule(rule, { allowStar = true } = {}) {
+export function validateHostRule(rule: unknown, { allowStar = true }: { allowStar?: boolean } = {}): string {
   if (typeof rule !== "string" || rule.trim() === "") {
     throw new Error("opencode-sandbox: host rules must be non-empty strings")
   }
@@ -441,11 +470,11 @@ export function validateHostRule(rule, { allowStar = true } = {}) {
   return value.toLowerCase()
 }
 
-function stripBrackets(value) {
+function stripBrackets(value: string): string {
   return value.startsWith("[") && value.endsWith("]") ? value.slice(1, -1) : value
 }
 
-function isLikelyIpv6(value) {
+function isLikelyIpv6(value: string): boolean {
   const stripped = stripBrackets(value)
   return stripped.includes(":") && /^[0-9a-fA-F:.]+$/.test(stripped) && net.isIP(stripped) === 6
 }
@@ -461,21 +490,35 @@ function isLikelyIpv6(value) {
  * @param {string} [params.workspace] workspace root used to resolve relative user paths and denied globs
  * @param {boolean} [params.prepare] create missing shared cache directories
  */
-export function resolveEffectivePolicy({ sandbox, cwd, env = process.env, platform = process.platform, workspace, prepare = false }) {
+export function resolveEffectivePolicy({
+  sandbox,
+  cwd,
+  env = process.env,
+  platform = process.platform,
+  workspace,
+  prepare = false,
+}: {
+  sandbox: SandboxConfig
+  cwd: string
+  env?: NodeJS.ProcessEnv
+  platform?: NodeJS.Platform
+  workspace?: string
+  prepare?: boolean
+}): EffectivePolicy {
   const pkey = platformKey(platform)
   const resolvedCwd = path.resolve(cwd || process.cwd())
   const resolvedWorkspace = path.resolve(workspace || resolvedCwd)
-  const notes = []
-  const sections = {}
+  const notes: string[] = []
+  const sections: Record<string, unknown> = {}
 
   const userRw = collectUserPathLists(sandbox, "readwritePaths", pkey)
   const userRo = collectUserPathLists(sandbox, "readonlyPaths", pkey)
   const userDenied = collectUserPathLists(sandbox, "deniedPaths", pkey)
   const userEnumerate = collectUserPathLists(sandbox, "enumeratePaths", pkey)
 
-  const readwritePaths = []
-  const readonlyPaths = []
-  const deniedPaths = []
+  const readwritePaths: string[] = []
+  const readonlyPaths: string[] = []
+  const deniedPaths: string[] = []
 
   // Working directory and git repository grants.
   if (sandbox.addCurrentWorkingDirectory) {
@@ -487,7 +530,7 @@ export function resolveEffectivePolicy({ sandbox, cwd, env = process.env, platfo
     }
     const repo = findGitRepo(resolvedCwd)
     if (repo) {
-      const gitGrants = { readonlyPaths: [], readwritePaths: [] }
+      const gitGrants: { readonlyPaths: string[]; readwritePaths: string[] } = { readonlyPaths: [], readwritePaths: [] }
       // Only the repository above the working directory is read-only. When
       // cwd is the repository root, adding it to both lists could make MXC
       // apply the read-only mount to the working directory itself.
@@ -500,7 +543,7 @@ export function resolveEffectivePolicy({ sandbox, cwd, env = process.env, platfo
 
       // Git config, hooks and repository-controlled settings are read-only:
       // git outside the sandbox executes programs those files name.
-      const locked = [path.join(repo.gitDir, "config"), path.join(repo.gitDir, "hooks")]
+      const locked: string[] = [path.join(repo.gitDir, "config"), path.join(repo.gitDir, "hooks")]
       const hooksPath = readGitCoreHooksPath(repo.gitDir)
       if (hooksPath) {
         locked.push(path.resolve(repo.repoRoot, hooksPath))
@@ -587,12 +630,12 @@ export function resolveEffectivePolicy({ sandbox, cwd, env = process.env, platfo
 
   // Network.
   const net = sandbox.userPolicy.network
-  const allowedHosts = []
-  const blockedHosts = []
+  const allowedHosts: string[] = []
+  const blockedHosts: string[] = []
   for (const rule of net.allowedHosts ?? []) allowedHosts.push(validateHostRule(rule, { allowStar: false }))
   for (const rule of net.blockedHosts ?? []) blockedHosts.push(validateHostRule(rule, { allowStar: true }))
 
-  let proxy
+  let proxy: ProxyConfig | undefined
   if (net.proxy && typeof net.proxy.url === "string" && net.proxy.url.trim() !== "") {
     let url
     try {
@@ -623,7 +666,7 @@ export function resolveEffectivePolicy({ sandbox, cwd, env = process.env, platfo
     }
   }
 
-  const extraCaCertificates = []
+  const extraCaCertificates: string[] = []
   for (const raw of net.extraCaCertificates ?? []) {
     const expanded = expandConfigValue(raw, env, { failOnMissing: false })
     const resolved = resolveUserPath(expanded.value || raw, { cwd: resolvedWorkspace, env })
@@ -631,7 +674,7 @@ export function resolveEffectivePolicy({ sandbox, cwd, env = process.env, platfo
   }
 
   const needProxy = allowedHosts.length > 0 || blockedHosts.length > 0 || Boolean(proxy)
-  const network = {
+  const network: EffectiveNetworkPolicy = {
     allowOutbound: net.allowOutbound,
     allowLocalNetwork: net.allowLocalNetwork,
     allowedHosts,
@@ -641,7 +684,7 @@ export function resolveEffectivePolicy({ sandbox, cwd, env = process.env, platfo
     useLocalProxy: needProxy,
   }
 
-  const unsupported = {}
+  const unsupported: Record<string, string> = {}
   if (sandbox.sandboxLspServers) unsupported.sandboxLspServers = "OpenCode has no plugin hook for LSP server delivery"
   if (sandbox.sandboxExtensions) unsupported.sandboxExtensions = "OpenCode has no plugin hook for extension processes"
   if (sandbox.auth.git || sandbox.auth.gh) {
@@ -675,8 +718,8 @@ export function resolveEffectivePolicy({ sandbox, cwd, env = process.env, platfo
   }
 }
 
-export function formatPolicyReport(policy) {
-  const lines = []
+export function formatPolicyReport(policy: EffectivePolicy): string {
+  const lines: string[] = []
   lines.push(`Sandbox policy (${policy.platform})`)
   lines.push(`Working directory: ${policy.cwd}`)
   lines.push("Project-level config: restrictive only (cannot disable or loosen device settings)")

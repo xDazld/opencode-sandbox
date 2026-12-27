@@ -2,8 +2,8 @@ import assert from "node:assert/strict"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import test from "node:test"
-import { loadSandboxConfig } from "../src/config.js"
+import { afterEach, test } from "bun:test"
+import { loadSandboxConfig } from "../src/config.ts"
 import {
   MXC_POLICY_VERSION,
   discoverOpenCodePaths,
@@ -11,11 +11,19 @@ import {
   formatPolicyReport,
   resolveEffectivePolicy,
   validateHostRule,
-} from "../src/policy.js"
+} from "../src/policy.ts"
 
-function setupWorkspace(t) {
+const cleanups: Array<() => void | Promise<void>> = []
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const cleanup = cleanups.pop()
+    if (cleanup) await cleanup()
+  }
+})
+
+function setupWorkspace() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-sandbox-policy-"))
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  cleanups.push(() => fs.rmSync(root, { recursive: true, force: true }))
   const home = path.join(root, "home")
   const repo = path.join(root, "repo")
   const cwd = path.join(repo, "packages", "app")
@@ -38,16 +46,17 @@ function setupWorkspace(t) {
   return { root, home, repo, cwd, bin, jdk, outside }
 }
 
-function writeDeviceSandbox(ws, sandboxConfig) {
+function writeDeviceSandbox(ws: { home: string }, sandboxConfig: unknown): void {
   const dir = path.join(ws.home, ".config", "opencode")
   fs.mkdirSync(dir, { recursive: true })
   fs.writeFileSync(path.join(dir, "sandbox.json"), JSON.stringify({ sandbox: sandboxConfig }))
 }
 
 const linux = process.platform === "linux"
+const testLinux = linux ? test : test.skip
 
-test("findGitRepo finds .git directories and gitdir files", (t) => {
-  const ws = setupWorkspace(t)
+test("findGitRepo finds .git directories and gitdir files", () => {
+  const ws = setupWorkspace()
   assert.deepEqual(findGitRepo(ws.cwd), { repoRoot: ws.repo, gitDir: path.join(ws.repo, ".git") })
 
   const worktree = path.join(ws.root, "worktree")
@@ -56,11 +65,11 @@ test("findGitRepo finds .git directories and gitdir files", (t) => {
   assert.deepEqual(findGitRepo(worktree), { repoRoot: worktree, gitDir: path.join(ws.repo, ".git") })
 })
 
-test("resolveEffectivePolicy mirrors Copilot's default filesystem grants", { skip: !linux }, (t) => {
-  const ws = setupWorkspace(t)
+testLinux("resolveEffectivePolicy mirrors Copilot's default filesystem grants", () => {
+  const ws = setupWorkspace()
   const env = {
     ...process.env,
-    HOME: ws.home,
+    HOME: ws.home, XDG_CONFIG_HOME: path.join(ws.home, ".config"),
     PATH: `${ws.bin}${path.delimiter}${process.env.PATH}`,
     JAVA_HOME: ws.jdk,
     TMPDIR: path.join(ws.root, "tmp"),
@@ -136,9 +145,9 @@ test("resolveEffectivePolicy mirrors Copilot's default filesystem grants", { ski
   assert.equal("enforce" in policy, false)
 })
 
-test("discoverOpenCodePaths grants logs, personal skills and session temp dir but not secrets", (t) => {
+test("discoverOpenCodePaths grants logs, personal skills and session temp dir but not secrets", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-sandbox-ocpaths-"))
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  cleanups.push(() => fs.rmSync(root, { recursive: true, force: true }))
   const home = path.join(root, "home")
   const data = path.join(home, ".local", "share")
   const config = path.join(home, ".config")
@@ -174,9 +183,9 @@ test("discoverOpenCodePaths grants logs, personal skills and session temp dir bu
   assert.ok(!result.readwritePaths.includes(path.join(data, "opencode")))
 })
 
-test("repository root is read/write when it is the working directory", { skip: !linux }, (t) => {
-  const ws = setupWorkspace(t)
-  const env = { ...process.env, HOME: ws.home }
+testLinux("repository root is read/write when it is the working directory", () => {
+  const ws = setupWorkspace()
+  const env = { ...process.env, HOME: ws.home, XDG_CONFIG_HOME: path.join(ws.home, ".config") }
   const { sandbox } = loadSandboxConfig({
     options: { sandbox: { enabled: true, allowDevToolAccess: false, allowTempStorage: false } },
     directory: ws.repo,
@@ -190,11 +199,11 @@ test("repository root is read/write when it is the working directory", { skip: !
   assert.ok(policy.filesystem.readwritePaths.includes(path.join(ws.repo, ".git")))
 })
 
-test("allowDevToolAccess / addCurrentWorkingDirectory / allowTempStorage toggles remove automatic grants", { skip: !linux }, (t) => {
-  const ws = setupWorkspace(t)
+testLinux("allowDevToolAccess / addCurrentWorkingDirectory / allowTempStorage toggles remove automatic grants", () => {
+  const ws = setupWorkspace()
   const env = {
     ...process.env,
-    HOME: ws.home,
+    HOME: ws.home, XDG_CONFIG_HOME: path.join(ws.home, ".config"),
     PATH: `${ws.bin}${path.delimiter}${process.env.PATH}`,
     JAVA_HOME: ws.jdk,
     TMPDIR: path.join(ws.root, "tmp"),
@@ -220,9 +229,9 @@ test("allowDevToolAccess / addCurrentWorkingDirectory / allowTempStorage toggles
   assert.ok(policy.notes.some((note) => note.includes("allowDevToolAccess is off")))
 })
 
-test("denied paths with unset environment variables fail closed", { skip: !linux }, (t) => {
-  const ws = setupWorkspace(t)
-  const env = { ...process.env, HOME: ws.home, UNSET_SECRET_PATH: "" }
+testLinux("denied paths with unset environment variables fail closed", () => {
+  const ws = setupWorkspace()
+  const env = { ...process.env, HOME: ws.home, XDG_CONFIG_HOME: path.join(ws.home, ".config"), UNSET_SECRET_PATH: "" }
   const { sandbox } = loadSandboxConfig({
     options: {
       sandbox: {
@@ -239,9 +248,9 @@ test("denied paths with unset environment variables fail closed", { skip: !linux
   )
 })
 
-test("user policy network proxy and host rules are resolved", { skip: !linux }, (t) => {
-  const ws = setupWorkspace(t)
-  const env = { ...process.env, HOME: ws.home, PROXY_PASSWORD: "s3cret" }
+testLinux("user policy network proxy and host rules are resolved", () => {
+  const ws = setupWorkspace()
+  const env = { ...process.env, HOME: ws.home, XDG_CONFIG_HOME: path.join(ws.home, ".config"), PROXY_PASSWORD: "s3cret" }
   writeDeviceSandbox(ws, {
     enabled: true,
     userPolicy: {
@@ -260,6 +269,7 @@ test("user policy network proxy and host rules are resolved", { skip: !linux }, 
   assert.equal(policy.network.allowOutbound, false)
   assert.deepEqual(policy.network.allowedHosts, ["example.com", "*.github.com", "10.0.0.0/8", "127.0.0.1"])
   assert.deepEqual(policy.network.blockedHosts, ["evil.example.com", "*"])
+  assert.ok(policy.network.proxy)
   assert.equal(policy.network.proxy.url, "http://proxy.internal:8080")
   assert.equal(policy.network.proxy.username, "u")
   assert.equal(policy.network.proxy.password, "s3cret")
@@ -282,9 +292,9 @@ test("validateHostRule accepts hostnames, wildcards, IPs and CIDRs and rejects m
   assert.throws(() => validateHostRule("two words"), /invalid host rule/)
 })
 
-test("proxy password keychain references are rejected with a clear error", { skip: !linux }, (t) => {
-  const ws = setupWorkspace(t)
-  const env = { ...process.env, HOME: ws.home }
+testLinux("proxy password keychain references are rejected with a clear error", () => {
+  const ws = setupWorkspace()
+  const env = { ...process.env, HOME: ws.home, XDG_CONFIG_HOME: path.join(ws.home, ".config") }
   writeDeviceSandbox(ws, {
     enabled: true,
     userPolicy: { network: { proxy: { url: "http://proxy:8080", password: "${secret:proxy-password}" } } },
@@ -296,9 +306,9 @@ test("proxy password keychain references are rejected with a clear error", { ski
   )
 })
 
-test("proxy URL with embedded credentials is rejected", { skip: !linux }, (t) => {
-  const ws = setupWorkspace(t)
-  const env = { ...process.env, HOME: ws.home }
+testLinux("proxy URL with embedded credentials is rejected", () => {
+  const ws = setupWorkspace()
+  const env = { ...process.env, HOME: ws.home, XDG_CONFIG_HOME: path.join(ws.home, ".config") }
   writeDeviceSandbox(ws, {
     enabled: true,
     userPolicy: { network: { proxy: { url: "http://u:p@proxy:8080" } } },

@@ -2,7 +2,7 @@
 
 GitHub Copilot-style **local sandboxing for OpenCode**, built on the same open-source sandbox engine GitHub Copilot CLI uses:
 
-- **Library:** [`@microsoft/mxc-sdk`](https://www.npmjs.com/package/@microsoft/mxc-sdk) — the Node SDK for Microsoft eXecution Containers (MXC), the policy-driven sandbox behind GitHub Copilot local sandboxing (`https://github.com/microsoft/mxc`).
+- **Library:** [`@microsoft/mxc-sdk`](https://www.npmjs.com/package/@microsoft/mxc-sdk) — the Node SDK for Microsoft eXecution Containers (MXC), run here under Bun, the policy-driven sandbox behind GitHub Copilot local sandboxing (`https://github.com/microsoft/mxc`).
 - **Backends (provided by MXC):**
   - Linux: Bubblewrap (`bwrap` 0.5.0+) with a private network namespace, `slirp4netns`, and a loopback filtering proxy.
   - macOS: Seatbelt (`/usr/bin/sandbox-exec`).
@@ -15,14 +15,14 @@ This plugin ports Copilot CLI's sandbox policy model and configuration shape to 
 ## Installation
 
 ```bash
-npm install
+bun install
 ```
 
 For a project-local plugin, add the package directory to `opencode.json(c)` (`"plugins": ["./opencode-sandbox"]`) or place a small loader under `.opencode/plugins/`:
 
 ```js
-// .opencode/plugins/opencode-sandbox/index.js
-export { default } from "/absolute/path/to/opencode-sandbox/src/index.js"
+// .opencode/plugins/opencode-sandbox/index.ts
+export { default } from "/absolute/path/to/opencode-sandbox/src/index.ts"
 ```
 
 OpenCode loads files under `.opencode/plugins/` automatically. Do not load the same copy both locally and through the global `plugins` config at the same time; the shell hook is guarded against double-wrapping, but OpenCode will list the plugin twice.
@@ -49,7 +49,7 @@ Plugin options can carry the sandbox config directly (`options.sandbox`), so the
 
 ### Requirements
 
-- Node.js 18+ for the sandbox launcher (MXC SDK 0.8.x; the plugin process itself runs in OpenCode's Bun runtime).
+- Bun 1.5+ for the plugin, sandbox launcher (`#!/usr/bin/env bun`), tests and TypeScript tooling. The source is TypeScript and runs directly under Bun.
 - Linux: `bwrap` 0.5.0 or newer. For network access: `slirp4netns`, `unshare`/`nsenter` (util-linux 2.35+), `ip`, `iptables`/`ip6tables` (nftables backend recommended), `/dev/net/tun`, and unprivileged user/network namespaces.
 - macOS: `/usr/bin/sandbox-exec` (Seatbelt).
 - Windows: a Windows 11 build supported by MXC's ProcessContainer/BaseContainer backend.
@@ -66,7 +66,7 @@ Device/global (trusted) configuration:
 3. environment overrides:
    - `OPENCODE_SANDBOX_ENABLED=1|0|true|false` (also `OPENCODE_SANDBOX`)
    - `OPENCODE_SANDBOX_DISABLE=1`, `OPENCODE_SANDBOX_DEBUG=1`
-   - `OPENCODE_SANDBOX_NODE` to choose the Node executable used for MCP wrapping
+   - `OPENCODE_SANDBOX_BUN` to choose the Bun executable used for MCP wrapping
 
 Project-level (untrusted) configuration:
 1. `<project>/.opencode/sandbox.json`
@@ -142,9 +142,9 @@ Additional plugin-specific options:
 
 | OpenCode surface | Mechanism | Notes |
 | --- | --- | --- |
-| Shell tool / `shell` API | `ctx.shell.hook("create.before")` rewrites `event.shell` to `src/runner.js`; the runner launches the real shell through `spawnSandboxFromConfig` from `@microsoft/mxc-sdk` | Preserves command, cwd, timeout, shell type, and environment. Streams stdout/stderr and propagates exit codes. |
+| Shell tool / `shell` API | `ctx.shell.hook("create.before")` rewrites `event.shell` to `src/runner.ts`; the runner launches the real shell through `spawnSandboxFromConfig` from `@microsoft/mxc-sdk` | Preserves command, cwd, timeout, shell type, and environment. Streams stdout/stderr and propagates exit codes. |
 | Built-in file tools (`read`, `write`, `edit`, `patch`, `glob`, `grep`) | `ctx.tool.hook("execute.before")` checks every path the call touches against the same resolved policy | Software-enforced best-effort check, like Copilot's built-in file tools. Symlinks are resolved to their targets. |
-| Local stdio MCP servers | `ctx.mcp.transform` wraps `command` with `node src/runner.js` in `OPENCODE_SANDBOX_MODE=exec` | Controlled by `sandboxMcpServers`. Remote MCP servers are not wrapped. |
+| Local stdio MCP servers | `ctx.mcp.transform` wraps `command` with `bun src/runner.ts` in `OPENCODE_SANDBOX_MODE=exec` | Controlled by `sandboxMcpServers`. Remote MCP servers are not wrapped. |
 | `sandbox_policy` tool | `ctx.tool.transform` registers a tool that prints the effective policy | Equivalent of `/sandbox policy` / `/sandbox status`. |
 | LSP servers, extension processes | Not available | OpenCode's plugin API exposes no hook for their process launch; the policy report lists this as not enforced. |
 
@@ -161,7 +161,7 @@ OpenCode's shell service runs the shell with `["-c", command]` (with shell-speci
 ### Network model
 
 - `allowOutbound` maps to MXC egress allow/deny.
-- When `allowedHosts` / `blockedHosts` / `proxy` are configured, the runner starts a loopback HTTP(S) proxy (`src/proxy.js`) inside the runner process, passes its URL to MXC (`runtimeConfig.networkProxy`), and sets `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` (and lowercase variants) in the sandboxed environment. MXC then denies direct egress and only exposes the proxy endpoint.
+- When `allowedHosts` / `blockedHosts` / `proxy` are configured, the runner starts a loopback HTTP(S) proxy (`src/proxy.ts`) inside the runner process, passes its URL to MXC (`runtimeConfig.networkProxy`), and sets `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` (and lowercase variants) in the sandboxed environment. MXC then denies direct egress and only exposes the proxy endpoint.
 - HTTPS traffic is tunnelled through the proxy with `CONNECT`; request headers inside the tunnel are not inspected or rewritten.
 - `allowLocalNetwork` controls loopback destinations.
 - Domain rules (`example.com`, `*.example.com`) are evaluated by that proxy. IP/CIDR rules are evaluated against DNS results. `blockedHosts` is checked before DNS and takes precedence.
@@ -230,7 +230,7 @@ Mirroring Copilot's `<sandbox is active>` guidance:
   - Successful shell commands (metadata exit code `0`) never get a hint, even if their output contains permission-like words.
   - Non-zero exit codes trigger classification. If OpenCode provides no numeric exit code, the output must look like a failure (denial/ambiguous fingerprint or an `exit code: N` line) to trigger a hint.
   - Already annotated output (containing `<sandbox is active...`) is not annotated again.
-  - Non-shell tool errors are not given shell failure hints; built-in file-tool path denials include this text directly from `src/path-policy.js`:
+  - Non-shell tool errors are not given shell failure hints; built-in file-tool path denials include this text directly from `src/path-policy.ts`:
     ```
     <sandbox is active and blocked this command. Do not attempt workarounds (alternative paths, retries, fallback tools). ...>
     ```
@@ -277,11 +277,11 @@ Consequences:
 The `sandbox_policy` tool prints the effective policy inside OpenCode. From a terminal:
 
 ```bash
-node src/cli.js status
-node src/cli.js policy --cwd /path/to/project --config .opencode/sandbox.json
-node src/cli.js policy --json
-node src/cli.js check ~/.ssh/id_rsa read
-node src/cli.js check /etc/hosts write
+bun src/cli.ts status
+bun src/cli.ts policy --cwd /path/to/project --config .opencode/sandbox.json
+bun src/cli.ts policy --json
+bun src/cli.ts check ~/.ssh/id_rsa read
+bun src/cli.ts check /etc/hosts write
 ```
 
 Example output:
@@ -377,23 +377,23 @@ Or in `opencode.json(c)`:
 
 `.github/workflows/publish.yml` runs on matching `v*` tag pushes:
 
-1. Runs `npm test`.
+1. Runs `bun install --frozen-lockfile`, `bun run typecheck`, and `bun test`.
 2. Verifies that the tag name matches `package.json`'s `version` (`v0.1.0` ↔ `0.1.0`).
-3. Packs the package with `npm pack` into `dist/`.
+3. Packs the package with `bun pm pack --destination dist`.
 4. Creates (or updates) a GitHub Release for the tag and uploads the packed `.tgz` using the built-in `GITHUB_TOKEN` (`contents: write`).
-5. If an `NPM_TOKEN` repository secret is configured, it also runs `npm publish --access public --provenance`; otherwise it skips npm with a notice and the GitHub Release remains the distribution point.
+5. If an `NPM_TOKEN` repository secret is configured, it also runs `bun publish --access public` with provenance enabled (`NPM_CONFIG_PROVENANCE=true`); otherwise it skips npm with a notice and the GitHub Release remains the distribution point.
 
 To cut a GitHub-only release:
 
 ```bash
-npm version patch --no-git-tag-version
-git add package.json package-lock.json
+bun pm version patch --no-git-tag-version
+git add package.json bun.lock
 git commit -m "Release v0.1.1"
 git tag v0.1.1
 git push origin main --tags
 ```
 
-You can also run the workflow manually from GitHub Actions (Actions → **Publish** → **Run workflow**): `dry_run` runs `npm publish --dry-run` only when `NPM_TOKEN` is configured, and does not create a GitHub Release.
+You can also run the workflow manually from GitHub Actions (Actions → **Publish** → **Run workflow**): `dry_run` runs `bun publish --dry-run` only when `NPM_TOKEN` is configured, and does not create a GitHub Release.
 
 ### Optional: publish to npm
 
@@ -406,7 +406,8 @@ You can also run the workflow manually from GitHub Actions (Actions → **Publis
 ## Development
 
 ```bash
-npm test
+bun test
+bun run typecheck
 ```
 
 The test suite includes:
@@ -416,8 +417,8 @@ The test suite includes:
 Manual CLI sanity checks:
 
 ```bash
-node src/cli.js status
-node src/cli.js policy --config .opencode/sandbox.example.json --cwd "$PWD"
+bun src/cli.ts status
+bun src/cli.ts policy --config .opencode/sandbox.example.json --cwd "$PWD"
 ```
 
 ## Reference

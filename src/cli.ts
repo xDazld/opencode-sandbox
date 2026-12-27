@@ -1,24 +1,31 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 /**
  * Small inspection CLI for opencode-sandbox.
  *
- *   node src/cli.js status [--cwd DIR] [--config FILE]
- *   node src/cli.js policy [--cwd DIR] [--config FILE] [--json]
- *   node src/cli.js check <path> [read|write] [--cwd DIR] [--config FILE]
+ *   bun src/cli.ts status [--cwd DIR] [--config FILE]
+ *   bun src/cli.ts policy [--cwd DIR] [--config FILE] [--json]
+ *   bun src/cli.ts check <path> [read|write] [--cwd DIR] [--config FILE]
  */
 
 import fs from "node:fs"
 import path from "node:path"
-import { loadSandboxConfig } from "./config.js"
-import { formatPolicyReport, resolveEffectivePolicy } from "./policy.js"
-import { checkPathAccess } from "./path-policy.js"
+import { loadSandboxConfig } from "./config.ts"
+import { formatPolicyReport, resolveEffectivePolicy } from "./policy.ts"
+import { checkPathAccess } from "./path-policy.ts"
+import type { EffectivePolicy, SandboxConfig } from "./types.ts"
 
-function parseArgs(argv) {
-  const positional = []
-  const flags = {}
+interface CliFlags {
+  json?: boolean
+  cwd?: string
+  config?: string
+}
+
+function parseArgs(argv: string[]): { positional: string[]; flags: CliFlags } {
+  const positional: string[] = []
+  const flags: CliFlags = {}
   let afterDashDash = false
   for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i]
+    const arg = argv[i]!
     if (afterDashDash) {
       positional.push(arg)
       continue
@@ -32,7 +39,7 @@ function parseArgs(argv) {
       continue
     }
     if (arg === "--cwd" || arg === "--config") {
-      flags[arg.slice(2)] = argv[++i]
+      flags[arg.slice(2) as "cwd" | "config"] = argv[++i]
       continue
     }
     positional.push(arg)
@@ -40,19 +47,24 @@ function parseArgs(argv) {
   return { positional, flags }
 }
 
-function loadFromFlags(flags) {
+function loadFromFlags(flags: CliFlags): {
+  cwd: string
+  sandbox: SandboxConfig
+  sources: string[]
+  ignored: string[]
+} {
   const cwd = path.resolve(flags.cwd || process.cwd())
-  let options
+  let options: unknown
   if (flags.config) {
     const file = path.resolve(flags.config)
-    const parsed = JSON.parse(fs.readFileSync(file, "utf8"))
+    const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as { sandbox?: unknown }
     options = parsed.sandbox ?? parsed
   }
   const { sandbox, sources, ignored } = loadSandboxConfig({ options, directory: cwd, env: process.env })
   return { cwd, sandbox, sources, ignored }
 }
 
-function withIgnoredNotes(policy, ignored) {
+function withIgnoredNotes(policy: EffectivePolicy, ignored: string[]): EffectivePolicy {
   if (!Array.isArray(ignored) || ignored.length === 0) return policy
   return {
     ...policy,
@@ -119,6 +131,6 @@ try {
     process.exitCode = 2
   }
 } catch (error) {
-  console.error(error?.message || String(error))
+  console.error(error instanceof Error ? error.message : String(error))
   process.exitCode = 1
 }

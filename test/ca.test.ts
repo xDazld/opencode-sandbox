@@ -3,12 +3,20 @@ import { execFileSync } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import test from "node:test"
-import { prepareExtraCaCertificates } from "../src/ca.js"
+import { afterEach, test } from "bun:test"
+import { prepareExtraCaCertificates } from "../src/ca.ts"
 
-function tempDir(t) {
+const cleanups: Array<() => void | Promise<void>> = []
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const cleanup = cleanups.pop()
+    if (cleanup) await cleanup()
+  }
+})
+
+function tempDir(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-sandbox-ca-"))
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }))
   return dir
 }
 
@@ -17,8 +25,8 @@ test("prepareExtraCaCertificates returns undefined without extra certificates", 
   assert.equal(prepareExtraCaCertificates({}), undefined)
 })
 
-test("prepareExtraCaCertificates rejects relative, missing, non-certificate and private-key files", (t) => {
-  const dir = tempDir(t)
+test("prepareExtraCaCertificates rejects relative, missing, non-certificate and private-key files", () => {
+  const dir = tempDir()
   assert.throws(() => prepareExtraCaCertificates({ extraCaCertificates: ["relative.pem"] }), /must be absolute/)
   assert.throws(
     () => prepareExtraCaCertificates({ extraCaCertificates: [path.join(dir, "missing.pem")] }),
@@ -32,7 +40,7 @@ test("prepareExtraCaCertificates rejects relative, missing, non-certificate and 
   assert.throws(() => prepareExtraCaCertificates({ extraCaCertificates: [privateKey] }), /contains a private key/)
 })
 
-test("prepareExtraCaCertificates creates a trust bundle and env vars for a valid CA", (t) => {
+test("prepareExtraCaCertificates creates a trust bundle and env vars for a valid CA", () => {
   let opensslAvailable = true
   try {
     execFileSync("openssl", ["version"], { stdio: "ignore" })
@@ -40,10 +48,9 @@ test("prepareExtraCaCertificates creates a trust bundle and env vars for a valid
     opensslAvailable = false
   }
   if (!opensslAvailable) {
-    t.skip("openssl is not available")
     return
   }
-  const dir = tempDir(t)
+  const dir = tempDir()
   const key = path.join(dir, "ca.key")
   const cert = path.join(dir, "ca.pem")
   execFileSync(
@@ -70,7 +77,7 @@ test("prepareExtraCaCertificates creates a trust bundle and env vars for a valid
 
   const bundle = prepareExtraCaCertificates({ extraCaCertificates: [cert] })
   assert.ok(bundle)
-  t.after(() => bundle.cleanup())
+  cleanups.push(() => bundle.cleanup())
   assert.equal(fs.existsSync(bundle.path), true)
   assert.match(fs.readFileSync(bundle.path, "utf8"), /-----BEGIN CERTIFICATE-----/)
   assert.equal(bundle.certificates.length, 1)

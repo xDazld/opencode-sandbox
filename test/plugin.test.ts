@@ -2,8 +2,16 @@ import assert from "node:assert/strict"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import test from "node:test"
-import plugin from "../src/index.js"
+import { afterEach, test } from "bun:test"
+import plugin from "../src/index.ts"
+
+const cleanups: Array<() => void | Promise<void>> = []
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const cleanup = cleanups.pop()
+    if (cleanup) await cleanup()
+  }
+})
 
 // Isolate from the developer machine's global OpenCode/sandbox config.
 const TEST_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-sandbox-test-home-"))
@@ -17,43 +25,43 @@ process.on("exit", () => {
   }
 })
 
-function makeFakeContext(directory, options) {
-  const hooks = {}
-  const shellHooks = {}
-  const toolHooks = {}
-  const sessionHooks = {}
-  const mcpTransforms = []
-  const toolTransforms = []
-  const mcpServers = new Map()
-  const registeredTools = new Map()
+function makeFakeContext(directory: string, options?: any) {
+  const hooks: Record<string, any> = {}
+  const shellHooks: Record<string, (event: any) => any> = {}
+  const toolHooks: Record<string, (event: any) => any> = {}
+  const sessionHooks: Record<string, (event: any) => any> = {}
+  const mcpTransforms: Array<(editor: any) => void> = []
+  const toolTransforms: Array<(editor: any) => void> = []
+  const mcpServers = new Map<string, any>()
+  const registeredTools = new Map<string, any>()
 
-  const ctx = {
+  const ctx: any = {
     location: { directory },
     options,
     session: {
-      hook: async (name, callback) => {
+      hook: async (name: string, callback: any) => {
         sessionHooks[name] = callback
         return { dispose() {} }
       },
     },
     shell: {
-      hook: async (name, callback) => {
+      hook: async (name: string, callback: any) => {
         shellHooks[name] = callback
         return { dispose() {} }
       },
     },
     tool: {
-      hook: async (name, callback) => {
+      hook: async (name: string, callback: any) => {
         toolHooks[name] = callback
         return { dispose() {} }
       },
-      transform: async (callback) => {
+      transform: async (callback: any) => {
         toolTransforms.push(callback)
         return { dispose() {} }
       },
     },
     mcp: {
-      transform: async (callback) => {
+      transform: async (callback: any) => {
         mcpTransforms.push(callback)
         return { dispose() {} }
       },
@@ -61,18 +69,18 @@ function makeFakeContext(directory, options) {
   }
   const mcpEditor = {
     list: () => [...mcpServers.entries()],
-    get: (name) => mcpServers.get(name),
-    set: (name, config) => mcpServers.set(name, config),
-    update: (name, update) => {
+    get: (name: string) => mcpServers.get(name),
+    set: (name: string, config: any) => mcpServers.set(name, config),
+    update: (name: string, update: (draft: any) => void) => {
       const existing = mcpServers.get(name)
       if (existing) update(existing)
     },
-    remove: (name) => mcpServers.delete(name),
+    remove: (name: string) => mcpServers.delete(name),
   }
   const toolEditor = {
-    add: (tool) => registeredTools.set(tool.name, tool),
+    add: (tool: any) => registeredTools.set(tool.name, tool),
     list: () => [...registeredTools.values()],
-    get: (name) => registeredTools.get(name),
+    get: (name: string) => registeredTools.get(name),
     update() {},
     remove() {},
     namespace() {},
@@ -80,14 +88,14 @@ function makeFakeContext(directory, options) {
   return { ctx, shellHooks, toolHooks, sessionHooks, mcpTransforms, toolTransforms, mcpServers, mcpEditor, toolEditor, registeredTools, hooks }
 }
 
-function tempDir(t) {
+function tempDir(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-sandbox-plugin-"))
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }))
   return dir
 }
 
-function setEnv(t, values) {
-  const previous = {}
+function setEnv(values: Record<string, string | undefined>): () => void {
+  const previous: Record<string, string | undefined> = {}
   const keys = Object.keys(values)
   for (const key of keys) {
     previous[key] = process.env[key]
@@ -100,18 +108,18 @@ function setEnv(t, values) {
       else process.env[key] = previous[key]
     }
   }
-  t.after(restore)
+  cleanups.push(restore)
   return restore
 }
 
-function writeDeviceConfig(dir, config) {
+function writeDeviceConfig(dir: string, config: unknown): string {
   const file = path.join(dir, `device-sandbox-${Math.random().toString(16).slice(2)}.json`)
   fs.writeFileSync(file, JSON.stringify({ sandbox: config }))
   return file
 }
 
-test("plugin registers shell, tool, MCP and inspection hooks", async (t) => {
-  const dir = tempDir(t)
+test("plugin registers shell, tool, MCP and inspection hooks", async () => {
+  const dir = tempDir()
   const fake = makeFakeContext(dir, { sandbox: { enabled: false } })
   const cleanup = await plugin.setup(fake.ctx)
   assert.equal(typeof cleanup, "function")
@@ -121,12 +129,12 @@ test("plugin registers shell, tool, MCP and inspection hooks", async (t) => {
   assert.ok(fake.sessionHooks.context)
   assert.equal(fake.mcpTransforms.length, 1)
   assert.equal(fake.toolTransforms.length, 1)
-  await cleanup()
+  if (typeof cleanup === "function") await cleanup()
 })
 
-test("shell hook leaves the event untouched while sandbox is disabled", async (t) => {
-  const dir = tempDir(t)
-  setEnv(t, { OPENCODE_SANDBOX_ENABLED: "0" })
+test("shell hook leaves the event untouched while sandbox is disabled", async () => {
+  const dir = tempDir()
+  setEnv({ OPENCODE_SANDBOX_ENABLED: "0" })
   const fake = makeFakeContext(dir, { sandbox: { enabled: false } })
   await plugin.setup(fake.ctx)
   const event = {
@@ -141,8 +149,8 @@ test("shell hook leaves the event untouched while sandbox is disabled", async (t
   assert.deepEqual(event, before)
 })
 
-test("shell hook rewrites the executable and passes the resolved policy", async (t) => {
-  const dir = tempDir(t)
+test("shell hook rewrites the executable and passes the resolved policy", async () => {
+  const dir = tempDir()
   const fake = makeFakeContext(dir, {
     sandbox: {
       enabled: true,
@@ -161,12 +169,12 @@ test("shell hook rewrites the executable and passes the resolved policy", async 
     env: { ...process.env },
   }
   await fake.shellHooks["create.before"](event)
-  assert.match(event.shell, /src\/runner\.js$/)
+  assert.match(event.shell, /src\/runner\.ts$/)
   assert.equal(event.env.OPENCODE_SANDBOX_SHELL, "/bin/bash")
   assert.equal(event.env.OPENCODE_SANDBOX_CWD, dir)
   assert.equal(event.env.OPENCODE_SANDBOX_TIMEOUT, "5000")
   assert.equal(event.env.OPENCODE_SANDBOX_MODE, "shell")
-  const policy = JSON.parse(Buffer.from(event.env.OPENCODE_SANDBOX_POLICY, "base64").toString("utf8"))
+  const policy = JSON.parse(Buffer.from(String(event.env.OPENCODE_SANDBOX_POLICY), "base64").toString("utf8"))
   assert.equal(policy.cwd, dir)
   assert.ok(policy.filesystem.readwritePaths.includes(dir))
   assert.deepEqual(policy.network.allowedHosts, ["example.com"])
@@ -174,8 +182,8 @@ test("shell hook rewrites the executable and passes the resolved policy", async 
   assert.equal(event.command, "echo hi")
 })
 
-test("shell hook does not wrap twice when another plugin copy already wrapped the event", async (t) => {
-  const dir = tempDir(t)
+test("shell hook does not wrap twice when another plugin copy already wrapped the event", async () => {
+  const dir = tempDir()
   const fake = makeFakeContext(dir, { sandbox: { enabled: true } })
   await plugin.setup(fake.ctx)
   const event = {
@@ -185,19 +193,19 @@ test("shell hook does not wrap twice when another plugin copy already wrapped th
     shell: "/bin/bash",
     env: { ...process.env },
   }
-  event[Symbol.for("opencode-sandbox.wrapped")] = true
+  ;(event as any)[Symbol.for("opencode-sandbox.wrapped")] = true
   const before = { ...event, env: { ...event.env } }
   await fake.shellHooks["create.before"](event)
   assert.deepEqual(event, before)
 })
 
-test("allowBypass marker only bypasses when device config enables allowBypass", async (t) => {
-  const dir = tempDir(t)
+test("allowBypass marker only bypasses when device config enables allowBypass", async () => {
+  const dir = tempDir()
   const disabled = makeFakeContext(dir, { sandbox: { enabled: true, allowBypass: false } })
   await plugin.setup(disabled.ctx)
   let event = { command: "OPENCODE_SANDBOX_BYPASS=1 echo hi", cwd: dir, timeout: 0, shell: "/bin/bash", env: { ...process.env } }
   await disabled.shellHooks["create.before"](event)
-  assert.match(event.shell, /src\/runner\.js$/)
+  assert.match(event.shell, /src\/runner\.ts$/)
   assert.equal(event.command, "OPENCODE_SANDBOX_BYPASS=1 echo hi")
 
   // A project/plugin option cannot enable bypass when the device config has it off.
@@ -205,12 +213,12 @@ test("allowBypass marker only bypasses when device config enables allowBypass", 
   await plugin.setup(projectAttempt.ctx)
   event = { command: "OPENCODE_SANDBOX_BYPASS=1 echo hi", cwd: dir, timeout: 0, shell: "/bin/bash", env: { ...process.env } }
   await projectAttempt.shellHooks["create.before"](event)
-  assert.match(event.shell, /src\/runner\.js$/)
+  assert.match(event.shell, /src\/runner\.ts$/)
   assert.equal(event.command, "OPENCODE_SANDBOX_BYPASS=1 echo hi")
 
   // Device config enabling bypass permits the marker.
   const deviceConfig = writeDeviceConfig(dir, { allowBypass: true })
-  const restore = setEnv(t, { OPENCODE_SANDBOX_CONFIG: deviceConfig })
+  const restore = setEnv({ OPENCODE_SANDBOX_CONFIG: deviceConfig })
   const enabled = makeFakeContext(dir, { sandbox: { enabled: true } })
   await plugin.setup(enabled.ctx)
   event = { command: "OPENCODE_SANDBOX_BYPASS=1 echo hi", cwd: dir, timeout: 0, shell: "/bin/bash", env: { ...process.env } }
@@ -221,29 +229,29 @@ test("allowBypass marker only bypasses when device config enables allowBypass", 
   restore()
 })
 
-test("session context hook adds the sandbox reminder once while sandboxing is enabled", async (t) => {
-  const dir = tempDir(t)
+test("session context hook adds the sandbox reminder once while sandboxing is enabled", async () => {
+  const dir = tempDir()
   const enabled = makeFakeContext(dir, { sandbox: { enabled: true } })
   await plugin.setup(enabled.ctx)
-  const event = { system: [] }
+  const event: { system: Array<{ type: string; text?: string }> } = { system: [] }
   await enabled.sessionHooks.context(event)
   assert.equal(event.system.length, 1)
-  assert.match(event.system[0].text, /opencode-sandbox: sandbox-active/)
-  assert.match(event.system[0].text, /<sandbox is active>/)
+  assert.match(String(event.system[0]?.text), /opencode-sandbox: sandbox-active/)
+  assert.match(String(event.system[0]?.text), /<sandbox is active>/)
   await enabled.sessionHooks.context(event)
   assert.equal(event.system.length, 1)
 
-  const restore = setEnv(t, { OPENCODE_SANDBOX_ENABLED: "0" })
+  const restore = setEnv({ OPENCODE_SANDBOX_ENABLED: "0" })
   const disabled = makeFakeContext(dir, { sandbox: { enabled: false } })
   await plugin.setup(disabled.ctx)
-  const disabledEvent = { system: [] }
+  const disabledEvent: { system: Array<{ type: string; text?: string }> } = { system: [] }
   await disabled.sessionHooks.context(disabledEvent)
   assert.equal(disabledEvent.system.length, 0)
   restore()
 })
 
-test("execute.after hook appends the sandbox reminder to failed shell commands and errors", async (t) => {
-  const dir = tempDir(t)
+test("execute.after hook appends the sandbox reminder to failed shell commands and errors", async () => {
+  const dir = tempDir()
   const fake = makeFakeContext(dir, { sandbox: { enabled: true } })
   await plugin.setup(fake.ctx)
 
@@ -297,7 +305,7 @@ test("execute.after hook appends the sandbox reminder to failed shell commands a
   assert.match(errorEvent.error.message, /boom/)
   assert.match(errorEvent.error.message, /failed without a recognised denial fingerprint/)
 
-  const restore = setEnv(t, { OPENCODE_SANDBOX_ENABLED: "0" })
+  const restore = setEnv({ OPENCODE_SANDBOX_ENABLED: "0" })
   const disabled = makeFakeContext(dir, { sandbox: { enabled: false } })
   await plugin.setup(disabled.ctx)
   const untouched = {
@@ -311,8 +319,8 @@ test("execute.after hook appends the sandbox reminder to failed shell commands a
   restore()
 })
 
-test("tool hook enforces filesystem policy for built-in file tools", async (t) => {
-  const root = tempDir(t)
+test("tool hook enforces filesystem policy for built-in file tools", async () => {
+  const root = tempDir()
   const work = path.join(root, "work")
   const outside = path.join(root, "outside")
   fs.mkdirSync(work, { recursive: true })
@@ -335,8 +343,8 @@ test("tool hook enforces filesystem policy for built-in file tools", async (t) =
   await fake.toolHooks["execute.before"]({ ...base, tool: "shell", input: { command: "rm -rf /" } })
 })
 
-test("MCP transform wraps local stdio servers and skips remote/disabled ones", async (t) => {
-  const dir = tempDir(t)
+test("MCP transform wraps local stdio servers and skips remote/disabled ones", async () => {
+  const dir = tempDir()
   const fake = makeFakeContext(dir, {
     nodePath: process.execPath,
     sandbox: { enabled: true, sandboxMcpServers: true },
@@ -352,7 +360,7 @@ test("MCP transform wraps local stdio servers and skips remote/disabled ones", a
 
   const wrapped = fake.mcpServers.get("local")
   assert.equal(wrapped.command[0], process.execPath)
-  assert.match(wrapped.command[1], /src\/runner\.js$/)
+  assert.match(wrapped.command[1], /src\/runner\.ts$/)
   assert.deepEqual(wrapped.command.slice(2), ["npx", "my-mcp"])
   assert.equal(wrapped.environment.OPENCODE_SANDBOX_MCP_WRAPPED, "1")
   assert.equal(wrapped.environment.OPENCODE_SANDBOX_MODE, "exec")
@@ -367,8 +375,8 @@ test("MCP transform wraps local stdio servers and skips remote/disabled ones", a
   assert.deepEqual(fake.mcpServers.get("local").command, once)
 })
 
-test("project config cannot disable MCP sandboxing, but device config can", async (t) => {
-  const dir = tempDir(t)
+test("project config cannot disable MCP sandboxing, but device config can", async () => {
+  const dir = tempDir()
   // Project options attempting to disable MCP sandboxing are ignored.
   const projectAttempt = makeFakeContext(dir, {
     sandbox: { enabled: true, sandboxMcpServers: false },
@@ -376,11 +384,11 @@ test("project config cannot disable MCP sandboxing, but device config can", asyn
   projectAttempt.mcpServers.set("local", { type: "local", command: ["npx", "my-mcp"] })
   await plugin.setup(projectAttempt.ctx)
   for (const transform of projectAttempt.mcpTransforms) transform(projectAttempt.mcpEditor)
-  assert.match(projectAttempt.mcpServers.get("local").command[1], /src\/runner\.js$/)
+  assert.match(projectAttempt.mcpServers.get("local").command[1], /src\/runner\.ts$/)
 
   // Device-level config can disable MCP sandboxing.
   const deviceConfig = writeDeviceConfig(dir, { sandboxMcpServers: false })
-  const restore = setEnv(t, { OPENCODE_SANDBOX_CONFIG: deviceConfig })
+  const restore = setEnv({ OPENCODE_SANDBOX_CONFIG: deviceConfig })
   const fake = makeFakeContext(dir, { sandbox: { enabled: true } })
   fake.mcpServers.set("local", { type: "local", command: ["npx", "my-mcp"] })
   await plugin.setup(fake.ctx)
@@ -389,9 +397,9 @@ test("project config cannot disable MCP sandboxing, but device config can", asyn
   restore()
 })
 
-test("sandbox_policy inspection tool reports effective policy and disabled state", async (t) => {
-  const dir = tempDir(t)
-  const restore = setEnv(t, { OPENCODE_SANDBOX_ENABLED: "0" })
+test("sandbox_policy inspection tool reports effective policy and disabled state", async () => {
+  const dir = tempDir()
+  const restore = setEnv({ OPENCODE_SANDBOX_ENABLED: "0" })
   const disabledFake = makeFakeContext(dir, { sandbox: { enabled: false } })
   await plugin.setup(disabledFake.ctx)
   for (const transform of disabledFake.toolTransforms) transform(disabledFake.toolEditor)

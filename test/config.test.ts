@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import test from "node:test"
+import { afterEach, test } from "bun:test"
 import {
   composeRestrictiveConfig,
   createDefaultSandboxConfig,
@@ -11,11 +11,19 @@ import {
   loadSandboxConfig,
   normalizeSandboxConfig,
   resolveUserPath,
-} from "../src/config.js"
+} from "../src/config.ts"
 
-function tempDir(t) {
+const cleanups: Array<() => void | Promise<void>> = []
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const cleanup = cleanups.pop()
+    if (cleanup) await cleanup()
+  }
+})
+
+function tempDir(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-sandbox-config-"))
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }))
   return dir
 }
 
@@ -105,8 +113,8 @@ test("resolveUserPath expands ~ and resolves relative paths", () => {
   assert.equal(resolveUserPath("/abs/path", { cwd: "/work/app", env }), "/abs/path")
 })
 
-test("project files, plugin options and project enforce cannot turn off the sandbox", (t) => {
-  const root = tempDir(t)
+test("project files, plugin options and project enforce cannot turn off the sandbox", () => {
+  const root = tempDir()
   const home = path.join(root, "home")
   const project = path.join(root, "project")
   fs.mkdirSync(path.join(home, ".config", "opencode"), { recursive: true })
@@ -133,8 +141,8 @@ test("project files, plugin options and project enforce cannot turn off the sand
   assert.ok(result.ignored.includes("allowBypass"))
 })
 
-test("project allowBypass can only restrict; omitting it keeps the device value", (t) => {
-  const root = tempDir(t)
+test("project allowBypass can only restrict; omitting it keeps the device value", () => {
+  const root = tempDir()
   const home = path.join(root, "home")
   const project = path.join(root, "project")
   fs.mkdirSync(path.join(home, ".config", "opencode"), { recursive: true })
@@ -174,8 +182,8 @@ test("there is no enforce setting; old enforce keys are ignored", () => {
   assert.equal("enforce" in off, false)
 })
 
-test("device-level environment toggles configure the baseline; project config still cannot loosen", (t) => {
-  const root = tempDir(t)
+test("device-level environment toggles configure the baseline; project config still cannot loosen", () => {
+  const root = tempDir()
   const home = path.join(root, "home")
   const project = path.join(root, "project")
   fs.mkdirSync(path.join(home, ".config", "opencode"), { recursive: true })
@@ -210,8 +218,8 @@ test("device-level environment toggles configure the baseline; project config st
   assert.equal(projectEnabled.sandbox.enabled, true)
 })
 
-test("project config can only make the sandbox more restrictive", (t) => {
-  const root = tempDir(t)
+test("project config can only make the sandbox more restrictive", () => {
+  const root = tempDir()
   const home = path.join(root, "home")
   const project = path.join(root, "project")
   fs.mkdirSync(path.join(home, ".config", "opencode"), { recursive: true })
@@ -347,7 +355,7 @@ test("project config can only make the sandbox more restrictive", (t) => {
     "project-blocked.example.com",
   ])
   assert.deepEqual(sandbox.userPolicy.network.extraCaCertificates, ["/device-ca.pem"])
-  assert.equal(sandbox.userPolicy.network.proxy.url, "http://device-proxy:8080")
+  assert.equal(sandbox.userPolicy.network.proxy?.url, "http://device-proxy:8080")
 
   // Seatbelt capabilities can only narrow.
   assert.equal(sandbox.userPolicy.seatbelt.keychainAccess, false)
@@ -386,8 +394,8 @@ test("composeRestrictiveConfig lets a project narrow an empty allowlist and add 
   assert.ok(ignored.includes("userPolicy.filesystem.readwritePaths"))
 })
 
-test("loadSandboxConfig merges global, project, plugin options and env toggles", (t) => {
-  const root = tempDir(t)
+test("loadSandboxConfig merges global, project, plugin options and env toggles", () => {
+  const root = tempDir()
   const home = path.join(root, "home")
   const project = path.join(root, "project")
   fs.mkdirSync(path.join(home, ".config", "opencode"), { recursive: true })

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import test from "node:test"
+import { afterEach, test } from "bun:test"
 import {
   SANDBOX_ACTIVE_MARKER,
   SANDBOX_SYSTEM_MARKER,
@@ -8,7 +8,15 @@ import {
   buildSystemReminder,
   classifySandboxFailure,
   shouldAppendFailureReminder,
-} from "../src/reminders.js"
+} from "../src/reminders.ts"
+
+const cleanups: Array<() => void | Promise<void>> = []
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const cleanup = cleanups.pop()
+    if (cleanup) await cleanup()
+  }
+})
 
 test("buildSystemReminder describes the active sandbox and restrictive project config", () => {
   const reminder = buildSystemReminder()
@@ -177,47 +185,47 @@ test("shouldAppendFailureReminder mirrors classifySandboxFailure", () => {
 })
 
 test("buildFailureReminder returns the Copilot-specific guidance for each classification", () => {
-  assert.match(buildFailureReminder({ kind: "denied" }), /sandbox is active and blocked this command/)
+  assert.match(buildFailureReminder({ kind: "denied" }) ?? "", /sandbox is active and blocked this command/)
   assert.match(
-    buildFailureReminder({ kind: "network" }),
+    buildFailureReminder({ kind: "network" }) ?? "",
     /sandbox is active and blocked this command's network access/,
   )
-  const host = buildFailureReminder({ kind: "network-host", host: "api.example.com" })
+  const host = buildFailureReminder({ kind: "network-host", host: "api.example.com" }) ?? ""
   assert.match(host, /sandbox is active and blocked outbound access to api\.example\.com/)
   assert.match(host, /ask the user to allow api\.example\.com in their sandbox network policy/)
   assert.match(
-    buildFailureReminder({ kind: "suspected" }),
+    buildFailureReminder({ kind: "suspected" }) ?? "",
     /this failure may be caused by the active sandbox policy/,
   )
   assert.match(
-    buildFailureReminder({ kind: "no-fingerprint" }),
+    buildFailureReminder({ kind: "no-fingerprint" }) ?? "",
     /failed without a recognised denial fingerprint, so the failure may or may not be policy-related/,
   )
   assert.equal(buildFailureReminder(undefined), undefined)
 })
 
 test("appendToolResultReminder appends once to string and array content and error messages", () => {
-  const reminder = buildFailureReminder({ kind: "suspected" })
+  const reminder = buildFailureReminder({ kind: "suspected" }) ?? ""
   assert.match(reminder, /this failure may be caused by the active sandbox policy/)
   assert.match(reminder, new RegExp(SANDBOX_ACTIVE_MARKER.replace(/[<>]/g, "\\$&")))
 
-  const stringEvent = { status: "completed", result: { content: "original output\n" } }
+  const stringEvent: any = { status: "completed", result: { content: "original output\n" } }
   assert.equal(appendToolResultReminder(stringEvent, reminder), true)
   assert.equal(stringEvent.result.content, `original output\n\n${reminder}`)
   assert.equal(appendToolResultReminder(stringEvent, reminder), false)
   assert.equal(stringEvent.result.content.split(SANDBOX_ACTIVE_MARKER).length - 1, 1)
 
-  const arrayEvent = { status: "completed", result: { content: [{ type: "text", text: "hello" }] } }
+  const arrayEvent: any = { status: "completed", result: { content: [{ type: "text", text: "hello" }] } }
   assert.equal(appendToolResultReminder(arrayEvent, reminder), true)
   assert.equal(arrayEvent.result.content.length, 2)
   assert.deepEqual(arrayEvent.result.content[1], { type: "text", text: reminder })
   assert.equal(appendToolResultReminder(arrayEvent, reminder), false)
 
-  const emptyEvent = { status: "completed", result: {} }
+  const emptyEvent: any = { status: "completed", result: {} }
   assert.equal(appendToolResultReminder(emptyEvent, reminder), true)
   assert.equal(emptyEvent.result.content, reminder)
 
-  const errorEvent = { status: "error", error: { message: "failed to start" } }
+  const errorEvent: any = { status: "error", error: { message: "failed to start" } }
   assert.equal(appendToolResultReminder(errorEvent, reminder), true)
   assert.equal(errorEvent.error.message, `failed to start\n\n${reminder}`)
   assert.equal(appendToolResultReminder(errorEvent, reminder), false)

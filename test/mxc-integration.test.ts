@@ -4,14 +4,22 @@ import fs from "node:fs"
 import http from "node:http"
 import os from "node:os"
 import path from "node:path"
-import test from "node:test"
+import { afterEach, test } from "bun:test"
 import { fileURLToPath } from "node:url"
 import { getPlatformSupport } from "@microsoft/mxc-sdk"
-import plugin from "../src/index.js"
-import { loadSandboxConfig } from "../src/config.js"
-import { resolveEffectivePolicy } from "../src/policy.js"
+import plugin from "../src/index.ts"
+import { loadSandboxConfig } from "../src/config.ts"
+import { resolveEffectivePolicy } from "../src/policy.ts"
 
-const RUNNER_PATH = fileURLToPath(new URL("../src/runner.js", import.meta.url))
+const cleanups: Array<() => void | Promise<void>> = []
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const cleanup = cleanups.pop()
+    if (cleanup) await cleanup()
+  }
+})
+
+const RUNNER_PATH = fileURLToPath(new URL("../src/runner.ts", import.meta.url))
 
 // Isolate from the developer machine's global OpenCode/sandbox config.
 const TEST_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-sandbox-test-home-"))
@@ -29,19 +37,24 @@ const support = (() => {
   try {
     return getPlatformSupport()
   } catch (error) {
-    return { isSupported: false, reason: error.message }
+    return { isSupported: false, reason: error instanceof Error ? error.message : String(error) }
   }
 })()
 const skip = support.isSupported ? false : `MXC not supported on this host: ${support.reason}`
 const skipNetworkHosts = process.platform !== "linux" ? "proxy/host-rule tests currently target Linux" : skip
+const testMxc = skip ? test.skip : test
+const testNetwork = skipNetworkHosts ? test.skip : test
 
-function makeFakeContext(directory, options) {
-  const shellHooks = {}
-  const ctx = {
+function makeFakeContext(directory: string, options?: any): { ctx: any; shellHooks: Record<string, (event: any) => any> } {
+  const shellHooks: Record<string, (event: any) => any> = {}
+  const ctx: any = {
     location: { directory },
     options,
+    session: {
+      hook: async () => ({ dispose() {} }),
+    },
     shell: {
-      hook: async (name, callback) => {
+      hook: async (name: string, callback: (event: any) => any) => {
         shellHooks[name] = callback
         return { dispose() {} }
       },
@@ -57,8 +70,20 @@ function makeFakeContext(directory, options) {
   return { ctx, shellHooks }
 }
 
-function runProcess(command, args, { cwd, env, timeout = 30000 } = {}) {
-  return new Promise((resolve) => {
+interface ProcessResult {
+  code: number | null
+  signal: NodeJS.Signals | null
+  stdout: string
+  stderr: string
+  error?: Error
+}
+
+function runProcess(
+  command: string,
+  args: string[],
+  { cwd, env, timeout = 30000 }: { cwd?: string; env?: NodeJS.ProcessEnv; timeout?: number } = {},
+): Promise<ProcessResult> {
+  return new Promise<ProcessResult>((resolve) => {
     const child = spawn(command, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"] })
     let stdout = ""
     let stderr = ""
@@ -82,7 +107,19 @@ function runProcess(command, args, { cwd, env, timeout = 30000 } = {}) {
  * Run a command exactly the way OpenCode's Shell service does after the
  * plugin's shell.create.before hook has run.
  */
-async function runSandboxed({ directory, sandbox, command, extraEnv = {}, timeout = 0 }) {
+async function runSandboxed({
+  directory,
+  sandbox,
+  command,
+  extraEnv = {},
+  timeout = 0,
+}: {
+  directory: string
+  sandbox: any
+  command: string
+  extraEnv?: Record<string, string>
+  timeout?: number
+}) {
   const fake = makeFakeContext(directory, { sandbox })
   await plugin.setup(fake.ctx)
   const event = {
@@ -102,9 +139,9 @@ async function runSandboxed({ directory, sandbox, command, extraEnv = {}, timeou
   return { ...result, elapsedMs: Date.now() - started, event }
 }
 
-function setupWorkspace(t) {
+function setupWorkspace() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-sandbox-mxc-"))
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  cleanups.push(() => fs.rmSync(root, { recursive: true, force: true }))
   const work = path.join(root, "work")
   const outside = path.join(root, "outside")
   const home = path.join(root, "home")
@@ -125,8 +162,8 @@ const baseSandbox = {
   credentials: { envVars: {} },
 }
 
-test("end-to-end: shell hook + MXC runner enforces filesystem policy", { skip }, async (t) => {
-  const ws = setupWorkspace(t)
+testMxc("end-to-end: shell hook + MXC runner enforces filesystem policy", async () => {
+  const ws = setupWorkspace()
   const sandbox = {
     ...baseSandbox,
     userPolicy: { filesystem: { deniedPaths: ["**/.env"] } },
@@ -162,8 +199,8 @@ test("end-to-end: shell hook + MXC runner enforces filesystem policy", { skip },
   assert.equal(fs.existsSync(path.join(ws.outside, "created")), false)
 })
 
-test("end-to-end: missing denied path is created and blocked", { skip }, async (t) => {
-  const ws = setupWorkspace(t)
+testMxc("end-to-end: missing denied path is created and blocked", async () => {
+  const ws = setupWorkspace()
   const locked = path.join(ws.work, "locked.txt")
   const sandbox = {
     ...baseSandbox,
@@ -181,8 +218,8 @@ test("end-to-end: missing denied path is created and blocked", { skip }, async (
   assert.equal(fs.statSync(locked).isDirectory(), true)
 })
 
-test("end-to-end: allowOutbound=false blocks network access", { skip }, async (t) => {
-  const ws = setupWorkspace(t)
+testMxc("end-to-end: allowOutbound=false blocks network access", async () => {
+  const ws = setupWorkspace()
   const sandbox = {
     ...baseSandbox,
     userPolicy: { network: { allowOutbound: false, allowLocalNetwork: false } },
@@ -197,15 +234,18 @@ test("end-to-end: allowOutbound=false blocks network access", { skip }, async (t
   assert.match(result.stdout, /curl:[1-9]/)
 })
 
-test("end-to-end: local filtering proxy enforces host allow/block rules", { skip: skipNetworkHosts }, async (t) => {
-  const ws = setupWorkspace(t)
+testNetwork("end-to-end: local filtering proxy enforces host allow/block rules", async () => {
+  const ws = setupWorkspace()
   const server = http.createServer((req, res) => {
     res.writeHead(200, { "content-type": "text/plain" })
     res.end("LOCAL-TARGET")
   })
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve))
-  t.after(() => server.close())
-  const port = server.address().port
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()))
+  cleanups.push(() => {
+    server.close()
+  })
+  const serverAddress = server.address()
+  const port = typeof serverAddress === "object" && serverAddress ? serverAddress.port : 0
 
   const allowed = {
     ...baseSandbox,
@@ -268,8 +308,8 @@ test("end-to-end: local filtering proxy enforces host allow/block rules", { skip
   assert.doesNotMatch(deniedResult.stdout, /LOCAL-TARGET/)
 })
 
-test("end-to-end: OpenCode runtime paths are granted read-only/rw without exposing secrets", { skip }, async (t) => {
-  const ws = setupWorkspace(t)
+testMxc("end-to-end: OpenCode runtime paths are granted read-only/rw without exposing secrets", async () => {
+  const ws = setupWorkspace()
   const dataHome = path.join(ws.home, ".local", "share")
   const configHome = path.join(ws.home, ".config")
   for (const dir of [
@@ -329,8 +369,8 @@ test("end-to-end: OpenCode runtime paths are granted read-only/rw without exposi
   assert.match(result.stdout, /session-ok/)
 })
 
-test("end-to-end: exec mode (MCP) streams stdin/stdout inside the sandbox", { skip }, async (t) => {
-  const ws = setupWorkspace(t)
+testMxc("end-to-end: exec mode (MCP) streams stdin/stdout inside the sandbox", async () => {
+  const ws = setupWorkspace()
   const { sandbox } = loadSandboxConfig({
     options: { sandbox: baseSandbox },
     directory: ws.work,
@@ -379,8 +419,8 @@ test("end-to-end: exec mode (MCP) streams stdin/stdout inside the sandbox", { sk
   assert.equal(stdout.trim(), "EXEC-OK:hello-stdin:ENOENT")
 })
 
-test("end-to-end: auth.git restores host identity and isolates global Git config", { skip }, async (t) => {
-  const ws = setupWorkspace(t)
+testMxc("end-to-end: auth.git restores host identity and isolates global Git config", async () => {
+  const ws = setupWorkspace()
   execFileSync("git", ["init", "-q"], { cwd: ws.work })
   fs.writeFileSync(
     path.join(ws.home, ".gitconfig"),
@@ -417,8 +457,8 @@ test("end-to-end: auth.git restores host identity and isolates global Git config
   assert.match(result.stdout, /author=Host User <host@example\.com>\|committer=Host User <host@example\.com>/)
 })
 
-test("end-to-end: auth.git off does not restore host identity", { skip }, async (t) => {
-  const ws = setupWorkspace(t)
+testMxc("end-to-end: auth.git off does not restore host identity", async () => {
+  const ws = setupWorkspace()
   execFileSync("git", ["init", "-q"], { cwd: ws.work })
   fs.writeFileSync(path.join(ws.home, ".gitconfig"), "[user]\n\tname = Host User\n\temail = host@example.com\n")
   const sandbox = {
@@ -443,8 +483,8 @@ test("end-to-end: auth.git off does not restore host identity", { skip }, async 
   assert.match(result.stdout, /author_exit=128/)
 })
 
-test("end-to-end: shell timeout is reported by MXC", { skip }, async (t) => {
-  const ws = setupWorkspace(t)
+testMxc("end-to-end: shell timeout is reported by MXC", async () => {
+  const ws = setupWorkspace()
   const sandbox = { ...baseSandbox }
   const result = await runSandboxed({
     directory: ws.work,

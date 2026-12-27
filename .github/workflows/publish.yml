@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "Dry run (pack and npm publish --dry-run only; no GitHub Release or real npm publish)"
+        description: "Dry run (pack and bun publish --dry-run only; no GitHub Release or real npm publish)"
         required: false
         default: true
         type: boolean
@@ -22,29 +22,30 @@ concurrency:
 
 jobs:
   publish:
-    name: Test, release on GitHub, and optionally publish to npm
+    name: Typecheck, test, release on GitHub, and optionally publish to npm
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
         with:
-          node-version: "24"
-          registry-url: "https://registry.npmjs.org"
-          cache: "npm"
+          bun-version: "1.5.0"
 
       - name: Install dependencies
-        run: npm ci
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck
+        run: bun run typecheck
 
       - name: Run tests
-        run: npm test
+        run: bun test
 
       - name: Verify tag matches package version
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
-          VERSION="$(node -p "require('./package.json').version")"
+          VERSION="$(bun -e 'console.log((await Bun.file("package.json").json()).version)')"
           if [ "${GITHUB_REF_NAME}" != "v${VERSION}" ]; then
             echo "::error::Tag ${GITHUB_REF_NAME} does not match package.json version v${VERSION}"
             exit 1
@@ -52,12 +53,17 @@ jobs:
 
       - name: Set repository metadata
         run: |
-          npm pkg set repository.type=git "repository.url=git+https://github.com/${GITHUB_REPOSITORY}.git"
+          bun -e '
+            const file = "package.json";
+            const pkg = await Bun.file(file).json();
+            pkg.repository = { type: "git", url: `git+https://github.com/${process.env.GITHUB_REPOSITORY}.git` };
+            await Bun.write(file, JSON.stringify(pkg, null, 2) + "\n");
+          '
 
       - name: Pack tarball
         run: |
           mkdir -p dist
-          npm pack --pack-destination dist
+          bun pm pack --destination dist
 
       - name: Check npm token
         id: npm_auth
@@ -84,17 +90,24 @@ jobs:
               --verify-tag
           fi
 
-      - name: Publish to npm (dry run)
-        if: steps.npm_auth.outputs.configured == 'true' && github.event_name == 'workflow_dispatch' && inputs.dry_run
-        run: npm publish --access public --provenance --dry-run
+      - name: Configure npm authentication
+        if: steps.npm_auth.outputs.configured == 'true'
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          printf '//registry.npmjs.org/:_authToken=%s\n' "${NODE_AUTH_TOKEN}" > .npmrc
+
+      - name: Publish to npm (dry run)
+        if: steps.npm_auth.outputs.configured == 'true' && github.event_name == 'workflow_dispatch' && inputs.dry_run
+        env:
+          NPM_CONFIG_PROVENANCE: "true"
+        run: bun publish --access public --dry-run
 
       - name: Publish to npm
         if: steps.npm_auth.outputs.configured == 'true' && startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run
-        run: npm publish --access public --provenance
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NPM_CONFIG_PROVENANCE: "true"
+        run: bun publish --access public
 
       - name: Report skipped npm publish
         if: steps.npm_auth.outputs.configured != 'true'

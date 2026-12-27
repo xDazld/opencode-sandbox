@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 /**
  * Sandbox launcher used by the OpenCode plugin.
  *
@@ -17,39 +17,43 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { createConfigFromPolicy, getPlatformSupport, spawnSandboxFromConfig } from "@microsoft/mxc-sdk"
-import { prepareExtraCaCertificates } from "./ca.js"
-import { applyGitConfigEnv, prepareGitConfig } from "./git-config.js"
-import { startSandboxProxy } from "./proxy.js"
+import type { SandboxPolicy } from "@microsoft/mxc-sdk"
+import { prepareExtraCaCertificates } from "./ca.ts"
+import type { ExtraCaBundle } from "./ca.ts"
+import { applyGitConfigEnv, prepareGitConfig } from "./git-config.ts"
+import { startSandboxProxy } from "./proxy.ts"
+import type { SandboxProxy } from "./proxy.ts"
+import type { EffectiveNetworkPolicy, EffectivePolicy } from "./types.ts"
 
 const INTERNAL_PREFIX = "OPENCODE_SANDBOX_"
 const DEBUG = process.env.OPENCODE_SANDBOX_DEBUG === "1"
 
-function debugLog(...args) {
+function debugLog(...args: unknown[]): void {
   if (!DEBUG) return
   process.stderr.write(`[opencode-sandbox] ${args.map(String).join(" ")}\n`)
 }
 
-function fail(message, code = 125) {
+function fail(message: string, code = 125): never {
   process.stderr.write(`opencode-sandbox: ${message}\n`)
   process.exit(code)
 }
 
-function singleQuote(value) {
+function singleQuote(value: unknown): string {
   return `'${String(value).replace(/'/g, "'\\''")}'`
 }
 
-function quoteArg(value, platform = process.platform) {
+function quoteArg(value: unknown, platform: NodeJS.Platform = process.platform): string {
   if (platform === "win32") {
     return `"${String(value).replace(/"/g, '\\"')}"`
   }
   return singleQuote(value)
 }
 
-export function buildCommandLine(argv, platform = process.platform) {
+export function buildCommandLine(argv: string[], platform: NodeJS.Platform = process.platform): string {
   return argv.map((arg) => quoteArg(arg, platform)).join(" ")
 }
 
-export function shellArgsFor(shellPath, command, platform = process.platform) {
+export function shellArgsFor(shellPath: string, command: string, _platform: NodeJS.Platform = process.platform): string[] {
   const base = path.basename(shellPath).toLowerCase().replace(/\.exe$/, "")
   if (base === "cmd") return ["/c", command]
   if (base === "powershell" || base === "pwsh") return ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command]
@@ -57,8 +61,8 @@ export function shellArgsFor(shellPath, command, platform = process.platform) {
   return ["-c", command]
 }
 
-function readChildEnv(policy) {
-  const childEnv = {}
+function readChildEnv(policy: EffectivePolicy): Record<string, string> {
+  const childEnv: Record<string, string> = {}
   for (const [key, value] of Object.entries(process.env)) {
     if (value === undefined) continue
     if (key.startsWith(INTERNAL_PREFIX)) continue
@@ -73,7 +77,8 @@ function readChildEnv(policy) {
   return childEnv
 }
 
-function signalExitCode(signal) {
+function signalExitCode(signal: NodeJS.Signals | null): number {
+  if (!signal) return 125
   const number = os.constants.signals[signal]
   return typeof number === "number" ? 128 + number : 125
 }
@@ -83,11 +88,12 @@ async function main() {
   if (!encodedPolicy) {
     fail("runner was not invoked by the OpenCode plugin (OPENCODE_SANDBOX_POLICY is missing)")
   }
-  let policy
+  let policy: EffectivePolicy
   try {
-    policy = JSON.parse(Buffer.from(encodedPolicy, "base64").toString("utf8"))
+    policy = JSON.parse(Buffer.from(encodedPolicy, "base64").toString("utf8")) as EffectivePolicy
   } catch (error) {
-    fail(`could not decode sandbox policy: ${error.message}`)
+    const message = error instanceof Error ? error.message : String(error)
+    fail(`could not decode sandbox policy: ${message}`)
   }
 
   const cwd = process.env.OPENCODE_SANDBOX_CWD || process.cwd()
@@ -95,13 +101,13 @@ async function main() {
   const mode = process.env.OPENCODE_SANDBOX_MODE || "shell"
   const containment = policy.containment && policy.containment !== "process" ? policy.containment : "process"
 
-  let argv
+  let argv: string[]
   if (mode === "exec") {
     argv = process.argv.slice(2)
     if (argv.length === 0) fail("no command supplied in exec mode")
   } else {
     const args = process.argv.slice(2)
-    let command
+    let command: string | undefined
     if (args[0] === "-c" && args.length >= 2) command = args[1]
     else if (args.length > 0) command = args.join(" ")
     if (!command) fail("no command supplied")
@@ -116,8 +122,8 @@ async function main() {
   }
 
   const childEnv = readChildEnv(policy)
-  let ca
-  let proxy
+  let ca: ExtraCaBundle | undefined
+  let proxy: SandboxProxy | undefined
   const cleanup = () => {
     if (proxy) {
       proxy.close()
@@ -133,14 +139,14 @@ async function main() {
     ca = prepareExtraCaCertificates({ extraCaCertificates: policy.network?.extraCaCertificates ?? [] })
     if (ca) Object.assign(childEnv, ca.env)
 
-    const networkPolicy = policy.network ?? {}
-    let mxcNetwork
-    let runtimeConfig
+    const networkPolicy: EffectiveNetworkPolicy = policy.network
+    let mxcNetwork: NonNullable<SandboxPolicy["network"]>
+    let runtimeConfig: SandboxPolicy["runtimeConfig"] | undefined
     if (networkPolicy.useLocalProxy) {
       proxy = await startSandboxProxy({
         network: networkPolicy,
         caCertificates: ca?.certificates ?? [],
-        log: (message) => debugLog(message),
+        log: (message: string) => debugLog(message),
       })
       const proxyEnv = {
         HTTP_PROXY: proxy.url,
@@ -184,7 +190,7 @@ async function main() {
     // storage is not granted (it may live under /tmp).
     if (ca) readonlyPaths.push(ca.path)
 
-    const mxcPolicy = {
+    const mxcPolicy: SandboxPolicy = {
       version: policy.version || "0.8.0-alpha",
       filesystem: {
         readwritePaths: policy.filesystem?.readwritePaths ?? [],
@@ -197,6 +203,7 @@ async function main() {
     }
 
     const config = createConfigFromPolicy(mxcPolicy, containment)
+    if (!config.process) config.process = { commandLine: "" }
     config.process.commandLine = commandLine
     config.process.cwd = cwd
     if (timeout > 0) config.process.timeout = timeout
@@ -210,7 +217,7 @@ async function main() {
     )
 
     let finished = false
-    const finish = (code) => {
+    const finish = (code: number) => {
       if (finished) return
       finished = true
       cleanup()
@@ -222,15 +229,11 @@ async function main() {
       process.exitCode = code
     }
 
-    for (const [streamIn, streamOut] of [
-      [child.stdout, process.stdout],
-      [child.stderr, process.stderr],
-    ]) {
-      streamIn.on("data", (chunk) => streamOut.write(chunk))
-    }
-    child.stdin.on("error", () => {})
+    child.stdout?.on("data", (chunk) => process.stdout.write(chunk))
+    child.stderr?.on("data", (chunk) => process.stderr.write(chunk))
+    child.stdin?.on("error", () => {})
     process.stdin.on("error", () => {})
-    process.stdin.pipe(child.stdin)
+    if (child.stdin) process.stdin.pipe(child.stdin)
 
     child.on("error", (error) => {
       process.stderr.write(`opencode-sandbox: failed to start sandboxed command: ${error.message}\n`)
@@ -240,7 +243,8 @@ async function main() {
       finish(typeof code === "number" ? code : signalExitCode(signal))
     })
 
-    for (const signal of ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"]) {
+    const signals: NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"]
+    for (const signal of signals) {
       process.on(signal, () => {
         try {
           child.kill(signal)
@@ -252,10 +256,12 @@ async function main() {
     process.on("exit", cleanup)
   } catch (error) {
     cleanup()
-    fail(error?.stack && DEBUG ? error.stack : (error?.message || String(error)))
+    const message = error instanceof Error ? error.message : String(error)
+    fail(DEBUG && error instanceof Error && error.stack ? error.stack : message)
   }
 }
 
 main().catch((error) => {
-  fail(error?.stack && DEBUG ? error.stack : (error?.message || String(error)))
+  const message = error instanceof Error ? error.message : String(error)
+  fail(DEBUG && error instanceof Error && error.stack ? error.stack : message)
 })

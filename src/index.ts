@@ -9,27 +9,33 @@ import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { Plugin } from "@opencode/plugin"
 import { getPlatformSupport } from "@microsoft/mxc-sdk"
-import { loadSandboxConfig } from "./config.js"
-import { formatPolicyReport, resolveEffectivePolicy } from "./policy.js"
-import { enforceToolPaths } from "./path-policy.js"
+import { loadSandboxConfig } from "./config.ts"
+import { formatPolicyReport, resolveEffectivePolicy } from "./policy.ts"
+import { enforceToolPaths } from "./path-policy.ts"
 import {
   SANDBOX_SYSTEM_MARKER,
   appendToolResultReminder,
   buildFailureReminder,
   buildSystemReminder,
   classifySandboxFailure,
-} from "./reminders.js"
+} from "./reminders.ts"
+import type { EffectivePolicy, SandboxConfig } from "./types.ts"
+import type { ShellToolEventLike } from "./reminders.ts"
 
-const RUNNER_PATH = fileURLToPath(new URL("./runner.js", import.meta.url))
+const RUNNER_PATH = fileURLToPath(new URL("./runner.ts", import.meta.url))
 const DEBUG = process.env.OPENCODE_SANDBOX_DEBUG === "1"
 // Shared across duplicate plugin copies in the same process, without relying on
 // an environment variable a child process could inherit.
 const WRAPPED_EVENT = Symbol.for("opencode-sandbox.wrapped")
 
-function findNodeExecutable(env, configured) {
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+function findBunExecutable(env: NodeJS.ProcessEnv, configured?: string): string {
   if (configured) return configured
-  if (env.OPENCODE_SANDBOX_NODE) return env.OPENCODE_SANDBOX_NODE
-  const names = process.platform === "win32" ? ["node.exe", "node"] : ["node"]
+  if (env.OPENCODE_SANDBOX_BUN) return env.OPENCODE_SANDBOX_BUN
+  const names = process.platform === "win32" ? ["bun.exe", "bun"] : ["bun"]
   for (const dir of (env.PATH || "").split(path.delimiter)) {
     if (!dir) continue
     for (const name of names) {
@@ -42,7 +48,11 @@ function findNodeExecutable(env, configured) {
       }
     }
   }
-  return process.platform === "win32" ? "node.exe" : "/usr/bin/node"
+  return process.platform === "win32" ? "bun.exe" : "bun"
+}
+
+interface DisposableRegistration {
+  dispose: () => Promise<void> | void
 }
 
 export default Plugin.define({
@@ -54,10 +64,14 @@ export default Plugin.define({
       // read-only install location; npm preserves the executable bit
     }
 
-    const readConfig = (directory = ctx.location.directory) =>
+    const readConfig = (directory: string = ctx.location.directory) =>
       loadSandboxConfig({ options: ctx.options, directory, env: process.env })
 
-    const policyFor = (cwd, env, { prepare = false, directory = ctx.location.directory } = {}) => {
+    const policyFor = (
+      cwd: string,
+      env: NodeJS.ProcessEnv,
+      { prepare = false, directory = ctx.location.directory }: { prepare?: boolean; directory?: string } = {},
+    ): { sandbox: SandboxConfig; sources: string[]; policy: EffectivePolicy | undefined } => {
       const { sandbox, sources, ignored } = readConfig(directory)
       if (!sandbox.enabled) return { sandbox, sources, policy: undefined }
       const policy = resolveEffectivePolicy({
@@ -77,7 +91,7 @@ export default Plugin.define({
       return { sandbox, sources, policy }
     }
 
-    const assertSupported = (sandbox) => {
+    const assertSupported = (sandbox: SandboxConfig) => {
       const support = getPlatformSupport()
       if (!support.isSupported) {
         throw new Error(
@@ -103,7 +117,7 @@ export default Plugin.define({
     const shellRegistration = await ctx.shell.hook("create.before", async (event) => {
       // Guard against running twice (e.g. a project-local copy plus a globally
       // configured copy of this plugin): the first hook wins.
-      if (event.shell === RUNNER_PATH || event[WRAPPED_EVENT] === true) return
+      if (event.shell === RUNNER_PATH || (event as any)[WRAPPED_EVENT] === true) return
       const { policy, sandbox } = policyFor(event.cwd, event.env ?? process.env, { prepare: true })
       if (!sandbox.enabled || !policy) return
 
@@ -131,7 +145,7 @@ export default Plugin.define({
       if (DEBUG) env.OPENCODE_SANDBOX_DEBUG = "1"
       event.env = env
       event.shell = RUNNER_PATH
-      event[WRAPPED_EVENT] = true
+      ;(event as any)[WRAPPED_EVENT] = true
     })
 
     // ------------------------------------------------------------------
@@ -153,7 +167,7 @@ export default Plugin.define({
     // Model-facing sandbox reminders (equivalent of Copilot's
     // "<sandbox is active>" guidance in the prompt and on failures)
     // ------------------------------------------------------------------
-    let contextRegistration
+    let contextRegistration: DisposableRegistration | undefined
     try {
       contextRegistration = await ctx.session.hook("context", async (event) => {
         try {
@@ -171,49 +185,53 @@ export default Plugin.define({
           ) {
             return
           }
-          event.system.push({ type: "text", text: buildSystemReminder({ policy }) })
+          event.system.push({ type: "text", text: buildSystemReminder() })
         } catch {
           // A malformed sandbox config should not break model requests; the
           // shell hook reports the error fail-closed when a command runs.
         }
       })
     } catch (error) {
-      console.warn(`opencode-sandbox: could not register sandbox context reminder: ${error?.message || error}`)
+      console.warn(`opencode-sandbox: could not register sandbox context reminder: ${errorMessage(error)}`)
     }
 
-    let afterToolRegistration
+    let afterToolRegistration: DisposableRegistration | undefined
     try {
       afterToolRegistration = await ctx.tool.hook("execute.after", async (event) => {
-        const classification = classifySandboxFailure(event)
+        const classification = classifySandboxFailure(event as unknown as ShellToolEventLike)
         if (!classification) return
         try {
           const { sandbox } = readConfig()
           if (!sandbox.enabled) return
           const reminder = buildFailureReminder(classification)
-          if (reminder) appendToolResultReminder(event, reminder)
+          if (reminder) appendToolResultReminder(event as unknown as ShellToolEventLike, reminder)
         } catch {
           // Do not mask the original tool failure with a config error.
         }
       })
     } catch (error) {
-      console.warn(`opencode-sandbox: could not register sandbox failure reminder: ${error?.message || error}`)
+      console.warn(`opencode-sandbox: could not register sandbox failure reminder: ${errorMessage(error)}`)
     }
 
     // ------------------------------------------------------------------
     // Local (stdio) MCP servers
     // ------------------------------------------------------------------
-    let mcpRegistration
+    let mcpRegistration: DisposableRegistration | undefined
     try {
       mcpRegistration = await ctx.mcp.transform((editor) => {
         const { sandbox } = readConfig()
         if (!sandbox.enabled || !sandbox.sandboxMcpServers) return
-        const nodeExecutable = findNodeExecutable(process.env, ctx.options?.nodePath)
+        const bunExecutable = findBunExecutable(
+          process.env,
+          (ctx.options as { bunPath?: string } | undefined)?.bunPath,
+        )
         for (const [name, server] of editor.list()) {
           if (!server || server.type !== "local" || server.disabled) continue
           if (server.environment?.OPENCODE_SANDBOX_MCP_WRAPPED === "1") continue
           if (Array.isArray(server.command) && server.command.includes(RUNNER_PATH)) continue
           if (!Array.isArray(server.command) || server.command.length === 0) continue
-          const cwd = server.cwd || ctx.location.directory
+          const localServer = server as Extract<typeof server, { type: "local" }>
+          const cwd = localServer.cwd || ctx.location.directory
           const policy = resolveEffectivePolicy({
             sandbox,
             cwd,
@@ -222,12 +240,17 @@ export default Plugin.define({
             platform: process.platform,
             prepare: true,
           })
-          const originalCommand = server.command.slice()
+          const originalCommand = localServer.command.slice()
           editor.update(name, (draft) => {
-            draft.cwd = cwd
-            draft.command = [nodeExecutable, RUNNER_PATH, ...originalCommand]
-            draft.environment = {
-              ...(draft.environment ?? {}),
+            const target = draft as unknown as {
+              cwd?: string
+              command: string[]
+              environment?: Record<string, string>
+            }
+            target.cwd = cwd
+            target.command = [bunExecutable, RUNNER_PATH, ...originalCommand]
+            target.environment = {
+              ...(target.environment ?? {}),
               OPENCODE_SANDBOX_POLICY: Buffer.from(JSON.stringify(policy)).toString("base64"),
               OPENCODE_SANDBOX_CWD: cwd,
               OPENCODE_SANDBOX_MODE: "exec",
@@ -238,13 +261,13 @@ export default Plugin.define({
         }
       })
     } catch (error) {
-      console.warn(`opencode-sandbox: could not register MCP sandbox transform: ${error?.message || error}`)
+      console.warn(`opencode-sandbox: could not register MCP sandbox transform: ${errorMessage(error)}`)
     }
 
     // ------------------------------------------------------------------
     // Inspection tool, the plugin equivalent of `/sandbox policy`
     // ------------------------------------------------------------------
-    let toolRegistration
+    let toolRegistration: DisposableRegistration | undefined
     try {
       toolRegistration = await ctx.tool.transform((editor) => {
         if (editor.list().some((tool) => tool.name === "sandbox_policy")) return
@@ -284,7 +307,7 @@ export default Plugin.define({
         })
       })
     } catch (error) {
-      console.warn(`opencode-sandbox: could not register sandbox_policy tool: ${error?.message || error}`)
+      console.warn(`opencode-sandbox: could not register sandbox_policy tool: ${errorMessage(error)}`)
     }
 
     return async () => {
