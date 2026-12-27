@@ -10,6 +10,9 @@
  */
 
 import { spawnSync } from "node:child_process"
+import fs from "node:fs"
+import path from "node:path"
+import { canonicalPath, isPathWithin } from "./policy.ts"
 
 export interface GitConfigEntry {
   key: string
@@ -23,9 +26,17 @@ export interface GitConfigIdentity {
 
 export interface PrepareGitConfigInput {
   cwd: string
+  workspace?: string
+  blockedRoots?: string[]
   env?: NodeJS.ProcessEnv
   authGit?: boolean
-  readConfig?: (input: { cwd: string; env: NodeJS.ProcessEnv; key: string }) => string | undefined
+  readConfig?: (input: {
+    cwd: string
+    env: NodeJS.ProcessEnv
+    key: string
+    workspace?: string
+    blockedRoots?: string[]
+  }) => string | undefined
 }
 
 export interface PreparedGitConfig {
@@ -57,6 +68,32 @@ export const RESTORED_GIT_CONFIG_KEYS = Object.freeze([
   "gpg.program",
 ])
 
+function resolveTrustedGit(
+  env: NodeJS.ProcessEnv,
+  workspace?: string,
+  blockedRoots: string[] = [],
+): string | undefined {
+  const names = process.platform === "win32" ? ["git.exe", "git"] : ["git"]
+  const excludedRoots = [...(workspace ? [workspace] : []), ...blockedRoots]
+    .filter((root) => typeof root === "string" && root.length > 0)
+    .map((root) => canonicalPath(root))
+  for (const dir of (env.PATH || "").split(path.delimiter)) {
+    if (!dir) continue
+    for (const name of names) {
+      const candidate = path.join(dir, name)
+      try {
+        fs.accessSync(candidate, fs.constants.X_OK)
+      } catch {
+        continue
+      }
+      const realCandidate = canonicalPath(candidate)
+      if (excludedRoots.some((root) => isPathWithin(realCandidate, root))) continue
+      return candidate
+    }
+  }
+  return undefined
+}
+
 /**
  * Default host reader: runs `git config --get <key>` outside the sandbox with
  * the command's environment and working directory.
@@ -65,13 +102,19 @@ export function readHostGitConfigValue({
   cwd,
   env = process.env,
   key,
+  workspace,
+  blockedRoots,
 }: {
   cwd: string
   env?: NodeJS.ProcessEnv
   key: string
+  workspace?: string
+  blockedRoots?: string[]
 }): string | undefined {
   try {
-    const result = spawnSync("git", ["config", "--get", key], {
+    const gitExecutable = resolveTrustedGit(env, workspace, [...(blockedRoots ?? []), cwd])
+    if (!gitExecutable) return undefined
+    const result = spawnSync(gitExecutable, ["config", "--get", key], {
       cwd,
       env: { ...env, GIT_TERMINAL_PROMPT: "0" },
       encoding: "utf8",
@@ -90,6 +133,8 @@ export function readHostGitConfigValue({
  */
 export function prepareGitConfig({
   cwd,
+  workspace,
+  blockedRoots,
   env = process.env,
   authGit = false,
   readConfig = readHostGitConfigValue,
@@ -99,7 +144,7 @@ export function prepareGitConfig({
 
   if (authGit) {
     for (const key of RESTORED_GIT_CONFIG_KEYS) {
-      const value = readConfig({ cwd, env, key })
+      const value = readConfig({ cwd, env, key, workspace, blockedRoots })
       if (value === undefined || value === null || value === "") continue
       entries.push({ key, value: String(value) })
       if (key === "user.name") identity.name = String(value)

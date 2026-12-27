@@ -3,7 +3,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { afterEach, test } from "bun:test"
-import { loadSandboxConfig } from "../src/config.ts"
+import { createDefaultSandboxConfig, loadSandboxConfig } from "../src/config.ts"
 import {
   MXC_POLICY_VERSION,
   discoverOpenCodePaths,
@@ -318,4 +318,67 @@ testLinux("proxy URL with embedded credentials is rejected", () => {
     () => resolveEffectivePolicy({ sandbox, cwd: ws.cwd, env, platform: "linux", prepare: false }),
     /put proxy credentials in proxy\.username\/proxy\.password/,
   )
+})
+
+testLinux("working directory and git metadata outside the workspace are not granted", () => {
+  const ws = setupWorkspace()
+  const env = { ...process.env, HOME: ws.home, XDG_CONFIG_HOME: path.join(ws.home, ".config"), TMPDIR: path.join(ws.root, "tmp") }
+  fs.mkdirSync(env.TMPDIR, { recursive: true })
+  const sandbox = createDefaultSandboxConfig()
+  sandbox.allowDevToolAccess = false
+  sandbox.allowTempStorage = false
+
+  // A shell workdir outside the workspace must not become a read/write grant.
+  const outsideCwd = resolveEffectivePolicy({ sandbox, cwd: ws.outside, workspace: ws.repo, env, platform: "linux" })
+  assert.ok(!outsideCwd.filesystem.readwritePaths.includes(ws.outside))
+  assert.ok(outsideCwd.notes.some((note) => note.includes("outside the workspace")))
+
+  // A symlinked workdir inside the workspace that points outside must not grant the target either.
+  const escapeLink = path.join(ws.repo, "escape")
+  fs.symlinkSync(ws.outside, escapeLink)
+  const symlinkedCwd = resolveEffectivePolicy({ sandbox, cwd: escapeLink, workspace: ws.repo, env, platform: "linux" })
+  assert.ok(!symlinkedCwd.filesystem.readwritePaths.includes(ws.outside))
+
+  // A repository-controlled `.git` file pointing at an arbitrary host directory must not grant it.
+  const evilRepo = path.join(ws.root, "evil-repo")
+  fs.mkdirSync(evilRepo, { recursive: true })
+  fs.writeFileSync(path.join(evilRepo, ".git"), `gitdir: ${ws.outside}\n`)
+  const gitDirEscape = resolveEffectivePolicy({ sandbox, cwd: evilRepo, workspace: evilRepo, env, platform: "linux" })
+  assert.ok(!gitDirEscape.filesystem.readwritePaths.includes(ws.outside))
+  assert.ok(gitDirEscape.notes.some((note) => note.includes("git metadata")))
+
+  // A repository-controlled core.hooksPath must not add an arbitrary host path as read-only.
+  const hooksRepo = path.join(ws.root, "hooks-repo")
+  fs.mkdirSync(path.join(hooksRepo, ".git"), { recursive: true })
+  fs.writeFileSync(path.join(hooksRepo, ".git", "config"), `[core]\n\thooksPath = ${ws.outside}\n`)
+  const hooksEscape = resolveEffectivePolicy({ sandbox, cwd: hooksRepo, workspace: hooksRepo, env, platform: "linux" })
+  assert.ok(!hooksEscape.filesystem.readonlyPaths.includes(ws.outside))
+  assert.ok(!hooksEscape.filesystem.readwritePaths.includes(ws.outside))
+
+  // A real linked worktree (with a matching back-pointer) is still accepted.
+  const main = path.join(ws.root, "main")
+  const worktree = path.join(ws.root, "worktree")
+  const mainGit = path.join(main, ".git")
+  const worktreeGitDir = path.join(mainGit, "worktrees", "wt")
+  fs.mkdirSync(worktree, { recursive: true })
+  fs.mkdirSync(worktreeGitDir, { recursive: true })
+  fs.writeFileSync(path.join(worktree, ".git"), `gitdir: ${worktreeGitDir}\n`)
+  fs.writeFileSync(path.join(worktreeGitDir, "gitdir"), `${path.join(worktree, ".git")}\n`)
+  fs.writeFileSync(path.join(worktreeGitDir, "commondir"), "../..\n")
+  const linked = resolveEffectivePolicy({ sandbox, cwd: worktree, workspace: worktree, env, platform: "linux" })
+  assert.ok(linked.filesystem.readwritePaths.includes(worktreeGitDir))
+})
+
+testLinux("OpenCode temp directory symlinks are not granted", () => {
+  const ws = setupWorkspace()
+  const tempRoot = path.join(ws.root, "tmp")
+  fs.mkdirSync(tempRoot, { recursive: true })
+  fs.symlinkSync(ws.outside, path.join(tempRoot, "opencode"))
+  const env = { ...process.env, HOME: ws.home, XDG_CONFIG_HOME: path.join(ws.home, ".config"), TMPDIR: tempRoot }
+  const sandbox = createDefaultSandboxConfig()
+  sandbox.allowDevToolAccess = false
+  sandbox.allowTempStorage = false
+  const policy = resolveEffectivePolicy({ sandbox, cwd: ws.repo, workspace: ws.repo, env, platform: "linux" })
+  assert.ok(!policy.filesystem.readwritePaths.includes(path.join(tempRoot, "opencode")))
+  assert.ok(!policy.filesystem.readwritePaths.includes(ws.outside))
 })

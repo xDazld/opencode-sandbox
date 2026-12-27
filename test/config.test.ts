@@ -95,6 +95,15 @@ test("deepMerge deep-merges objects and replaces arrays", () => {
   assert.deepEqual(merged, { a: { b: 1, c: [3], e: 2 }, d: 1, f: true })
 })
 
+test("deepMerge ignores prototype-polluting keys", () => {
+  const override = JSON.parse('{"__proto__":{"polluted":true},"constructor":{"prototype":{"polluted":true}},"safe":1}')
+  const merged = deepMerge({ base: true }, override) as Record<string, any>
+  assert.equal(({} as any).polluted, undefined)
+  assert.equal(merged.polluted, undefined)
+  assert.equal(merged.safe, 1)
+  assert.equal(Object.getPrototypeOf(merged), Object.prototype)
+})
+
 test("expandConfigValue supports $VAR, ${VAR}, ${VAR:-default} and $$", () => {
   const env = { FOO: "foo", EMPTY: "" }
   assert.equal(expandConfigValue("$FOO/bar", env).value, "foo/bar")

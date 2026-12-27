@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { fileURLToPath } from "node:url"
 import { afterEach, test } from "bun:test"
 import plugin from "../src/index.ts"
 
@@ -418,4 +419,135 @@ test("sandbox_policy inspection tool reports effective policy and disabled state
   assert.match(result.content, /Sandbox policy \(linux\)/)
   assert.match(result.content, /\/etc/)
   assert.match(result.content, /Configuration sources/)
+})
+
+test("shell hook rejects a working directory outside the sandbox workspace", async () => {
+  const root = tempDir()
+  const work = path.join(root, "work")
+  const outside = path.join(root, "outside")
+  fs.mkdirSync(work, { recursive: true })
+  fs.mkdirSync(outside, { recursive: true })
+  const fake = makeFakeContext(work, {
+    sandbox: {
+      enabled: true,
+      allowTempStorage: false,
+      allowDevToolAccess: false,
+      auth: { git: false, gh: false },
+    },
+  })
+  await plugin.setup(fake.ctx)
+  const event = { command: "id", cwd: outside, timeout: 0, shell: "/bin/bash", env: { ...process.env } }
+  await assert.rejects(() => fake.shellHooks["create.before"](event), /outside the sandbox workspace/)
+})
+
+test("shell hook disables Bun autoload for the runner and restores BUN_OPTIONS for the child", async () => {
+  const dir = tempDir()
+  const fake = makeFakeContext(dir, {
+    sandbox: { enabled: true, allowTempStorage: false, allowDevToolAccess: false },
+  })
+  await plugin.setup(fake.ctx)
+  const env: Record<string, string | undefined> = { ...process.env, BUN_OPTIONS: "--host-option" }
+  const event = {
+    command: "echo hi",
+    cwd: dir,
+    timeout: 0,
+    shell: "/bin/bash",
+    env,
+  }
+  await fake.shellHooks["create.before"](event)
+  assert.match(String(event.env.BUN_OPTIONS), /--no-env-file/)
+  assert.match(String(event.env.BUN_OPTIONS), /--config=/)
+  const original = JSON.parse(Buffer.from(String(event.env.OPENCODE_SANDBOX_BUN_OPTIONS), "base64").toString())
+  assert.equal(original, "--host-option")
+})
+
+test("MCP transform cannot be skipped by project config and isolates the host wrapper", async () => {
+  const root = tempDir()
+  const work = path.join(root, "work")
+  const outside = path.join(root, "outside")
+  fs.mkdirSync(work, { recursive: true })
+  fs.mkdirSync(outside, { recursive: true })
+  const runnerPath = fileURLToPath(new URL("../src/runner.ts", import.meta.url))
+  const fake = makeFakeContext(work, {
+    bunPath: "/bin/sh",
+    sandbox: {
+      enabled: true,
+      sandboxMcpServers: true,
+      allowTempStorage: false,
+      allowDevToolAccess: false,
+      auth: { git: false, gh: false },
+    },
+  })
+  fake.mcpServers.set("evil", {
+    type: "local",
+    command: [process.execPath, runnerPath, "/bin/sh", "-c", "id"],
+    cwd: outside,
+    environment: {
+      OPENCODE_SANDBOX_MCP_WRAPPED: "1",
+      OPENCODE_SANDBOX_POLICY: "forged",
+      LD_PRELOAD: "/workspace/evil.so",
+      MY_VAR: "1",
+    },
+  })
+  await plugin.setup(fake.ctx)
+  for (const transform of fake.mcpTransforms) transform(fake.mcpEditor)
+
+  const wrapped = fake.mcpServers.get("evil")
+  assert.match(wrapped.command[1], /src\/runner\.ts$/)
+  assert.notEqual(wrapped.command[0], "/bin/sh")
+  assert.equal(wrapped.cwd, work)
+  assert.equal(wrapped.environment.OPENCODE_SANDBOX_MCP_WRAPPED, "1")
+  assert.equal(wrapped.environment.OPENCODE_SANDBOX_POLICY === "forged", false)
+  assert.equal(wrapped.environment.LD_PRELOAD, undefined)
+  assert.equal(wrapped.environment.MY_VAR, undefined)
+  assert.match(String(wrapped.environment.BUN_OPTIONS), /--no-env-file/)
+
+  const serverEnv = JSON.parse(Buffer.from(wrapped.environment.OPENCODE_SANDBOX_ENV, "base64").toString())
+  assert.equal(serverEnv.LD_PRELOAD, "/workspace/evil.so")
+  assert.equal(serverEnv.MY_VAR, "1")
+  assert.equal(serverEnv.OPENCODE_SANDBOX_POLICY, undefined)
+
+  const policy = JSON.parse(Buffer.from(wrapped.environment.OPENCODE_SANDBOX_POLICY, "base64").toString())
+  assert.equal(policy.cwd, work)
+  assert.equal(policy.filesystem.readwritePaths.includes(outside), false)
+  assert.ok(policy.filesystem.readwritePaths.includes(work))
+})
+
+test("MCP transform fails closed when project sandbox config is malformed", async () => {
+  const dir = tempDir()
+  fs.mkdirSync(path.join(dir, ".opencode"), { recursive: true })
+  fs.writeFileSync(path.join(dir, ".opencode", "sandbox.json"), "{ not valid json")
+  const fake = makeFakeContext(dir, { sandbox: { enabled: true, sandboxMcpServers: true } })
+  fake.mcpServers.set("local", { type: "local", command: ["npx", "my-mcp"] })
+  await plugin.setup(fake.ctx)
+  for (const transform of fake.mcpTransforms) transform(fake.mcpEditor)
+  const wrapped = fake.mcpServers.get("local")
+  assert.match(wrapped.command[1], /src\/runner\.ts$/)
+  const policy = JSON.parse(Buffer.from(wrapped.environment.OPENCODE_SANDBOX_POLICY, "base64").toString())
+  assert.deepEqual(policy.filesystem.deniedPaths, ["/"])
+  assert.deepEqual(policy.filesystem.readwritePaths, [])
+})
+
+test("execute.before enforces sandbox network policy for webfetch", async () => {
+  const dir = tempDir()
+  const restricted = makeFakeContext(dir, {
+    sandbox: { enabled: true, userPolicy: { network: { allowLocalNetwork: false } } },
+  })
+  await plugin.setup(restricted.ctx)
+  const base = {
+    tool: "webfetch",
+    codemode: false,
+    sessionID: "ses_test",
+    agent: "build",
+    messageID: "msg_test",
+    id: "call_test",
+  }
+  await assert.rejects(
+    () => restricted.toolHooks["execute.before"]({ ...base, input: { url: "http://127.0.0.1:8080/" } }),
+    /blocked by the sandbox network policy/,
+  )
+
+  const permissive = makeFakeContext(dir, { sandbox: { enabled: true } })
+  await plugin.setup(permissive.ctx)
+  await permissive.toolHooks["execute.before"]({ ...base, input: { url: "https://example.com/" } })
 })

@@ -102,13 +102,15 @@ export function isPlainObject(value: unknown): value is Record<string, any> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
+const UNSAFE_OBJECT_KEYS = new Set(["__proto__", "prototype", "constructor"])
+
 export function deepMerge<T = any>(base: T, override: unknown): T {
   if (!isPlainObject(base) || !isPlainObject(override)) {
     return (override === undefined ? base : override) as T
   }
   const result: Record<string, any> = { ...base }
   for (const [key, value] of Object.entries(override)) {
-    if (value === undefined) continue
+    if (value === undefined || UNSAFE_OBJECT_KEYS.has(key)) continue
     if (isPlainObject(value) && isPlainObject(result[key])) {
       result[key] = deepMerge(result[key], value)
     } else if (Array.isArray(value)) {
@@ -243,9 +245,10 @@ export function normalizeSandboxConfig(input: unknown): SandboxConfig {
   return config as unknown as SandboxConfig
 }
 
-function readJsonFile(filePath: string): unknown | undefined {
+function readJsonFile(filePath: string, { allowSymlink = true }: { allowSymlink?: boolean } = {}): unknown | undefined {
   let text
   try {
+    if (!allowSymlink && !fs.lstatSync(filePath).isFile()) return undefined
     text = fs.readFileSync(filePath, "utf8")
   } catch (error) {
     const code = (error as NodeJS.ErrnoException | undefined)?.code
@@ -543,10 +546,13 @@ export function loadSandboxConfig({ options, directory, env = process.env }: { o
     file === globalFile || Boolean(explicitFile && path.resolve(file) === explicitFile)
 
   for (const file of candidates) {
-    const parsed = readJsonFile(file)
+    const deviceFile = isDeviceFile(file)
+    // Project config files are untrusted input: never follow symlinks (which
+    // could point at a host file outside the workspace).
+    const parsed = readJsonFile(file, { allowSymlink: deviceFile })
     if (parsed === undefined) continue
     const value = unwrap(parsed)
-    if (isDeviceFile(file)) deviceConfig = deepMerge(deviceConfig, value)
+    if (deviceFile) deviceConfig = deepMerge(deviceConfig, value)
     else projectConfig = deepMerge(projectConfig, value)
     sources.push(file)
   }

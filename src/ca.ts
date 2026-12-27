@@ -88,7 +88,12 @@ export function prepareExtraCaCertificates({
 
   const bundle = readSystemCaBundle() + extras.join("")
   const file = path.join(os.tmpdir(), `opencode-sandbox-ca-${process.pid}-${crypto.randomBytes(6).toString("hex")}.pem`)
-  fs.writeFileSync(file, bundle, { mode: 0o600 })
+  const fd = fs.openSync(file, "wx", 0o600)
+  try {
+    fs.writeFileSync(fd, bundle)
+  } finally {
+    fs.closeSync(fd)
+  }
   const cleanup = () => {
     try {
       fs.unlinkSync(file)

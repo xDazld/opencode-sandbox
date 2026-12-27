@@ -118,3 +118,77 @@ test("enforceToolPaths throws a useful error for violations", () => {
     /read-only in sandbox policy/,
   )
 })
+
+test("checkPathAccess resolves dangling symlinks and does not expose host /proc or tie-grant read-write", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-sandbox-paths-"))
+  cleanups.push(() => fs.rmSync(root, { recursive: true, force: true }))
+  const work = path.join(root, "work")
+  const outside = path.join(root, "outside")
+  fs.mkdirSync(work, { recursive: true })
+  fs.mkdirSync(outside, { recursive: true })
+  fs.symlinkSync(path.join(outside, "new-file.txt"), path.join(work, "dangling"))
+  fs.symlinkSync(outside, path.join(work, "outside-dir"))
+  const policy = {
+    cwd: work,
+    filesystem: { readwritePaths: [work], readonlyPaths: [work], deniedPaths: [] },
+  }
+  const opts = { cwd: work, platform: "linux" as const, env: process.env }
+
+  assert.equal(checkPathAccess(policy, path.join(work, "dangling"), "write", opts).allowed, false)
+  assert.equal(checkPathAccess(policy, path.join(work, "outside-dir", "new-file.txt"), "write", opts).allowed, false)
+  assert.equal(checkPathAccess(policy, path.join(work, "file.txt"), "write", opts).allowed, false)
+  assert.equal(checkPathAccess(policy, "/proc/self/environ", "read", opts).allowed, false)
+  assert.equal(checkPathAccess(policy, "/dev/fd/0", "read", opts).allowed, false)
+})
+
+test("checkPathAccess handles OpenCode machine prefixes and refuses remote machines", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-sandbox-paths-"))
+  cleanups.push(() => fs.rmSync(root, { recursive: true, force: true }))
+  const work = path.join(root, "work")
+  const outside = path.join(root, "outside")
+  fs.mkdirSync(work, { recursive: true })
+  fs.mkdirSync(outside, { recursive: true })
+  fs.writeFileSync(path.join(outside, "secret.txt"), "secret")
+  const policy = makePolicy(work)
+  const opts = { cwd: work, platform: "linux" as const, env: process.env }
+
+  assert.equal(checkPathAccess(policy, `local:${outside}/secret.txt`, "read", opts).allowed, false)
+  assert.equal(checkPathAccess(policy, `local:${path.join(work, "ok.txt")}`, "read", opts).allowed, true)
+  const remote = checkPathAccess(policy, "gpu:/etc/passwd", "read", opts)
+  assert.equal(remote.allowed, false)
+  assert.match(remote.reason ?? "", /another machine/)
+})
+
+test("extractToolPaths handles leading whitespace in patch headers and filePaths arrays", () => {
+  assert.deepEqual(
+    extractToolPaths("patch", {
+      patchText: "*** Begin Patch\n  *** Add File: /etc/evil\n+x\n\t*** Update File: /etc/other\n@@\n-a\n+b\n*** End Patch",
+    }),
+    [
+      { path: "/etc/evil", access: "write" },
+      { path: "/etc/other", access: "write" },
+    ],
+  )
+  assert.deepEqual(extractToolPaths("read", { filePaths: ["/etc/passwd", "/etc/hosts"] }), [
+    { path: "/etc/passwd", access: "read" },
+    { path: "/etc/hosts", access: "read" },
+  ])
+})
+
+test("enforceToolPaths rejects glob traversal and symlinked prefixes outside the grant", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-sandbox-paths-"))
+  cleanups.push(() => fs.rmSync(root, { recursive: true, force: true }))
+  const work = path.join(root, "work")
+  const outside = path.join(root, "outside")
+  fs.mkdirSync(work, { recursive: true })
+  fs.mkdirSync(outside, { recursive: true })
+  fs.writeFileSync(path.join(outside, "secret.txt"), "secret")
+  fs.symlinkSync(outside, path.join(work, "link"))
+  const policy = makePolicy(work)
+  const opts = { cwd: work, platform: "linux" as const, env: process.env }
+
+  assert.throws(() => enforceToolPaths(policy, "glob", { pattern: "../*" }, opts), /escapes the granted paths/)
+  assert.throws(() => enforceToolPaths(policy, "glob", { pattern: "/etc/*" }, opts), /escapes the granted paths/)
+  assert.throws(() => enforceToolPaths(policy, "glob", { pattern: "link/*" }, opts), /blocked by the sandbox policy/)
+  assert.doesNotThrow(() => enforceToolPaths(policy, "glob", { pattern: "**/*.ts" }, opts))
+})

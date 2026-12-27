@@ -4,20 +4,30 @@
  * GitHub Copilot CLI uses (@microsoft/mxc-sdk).
  */
 
+import crypto from "node:crypto"
 import fs from "node:fs"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { Plugin } from "@opencode/plugin"
 import { getPlatformSupport } from "@microsoft/mxc-sdk"
 import { loadSandboxConfig } from "./config.ts"
-import { formatPolicyReport, resolveEffectivePolicy } from "./policy.ts"
+import {
+  MXC_POLICY_VERSION,
+  canonicalPath,
+  formatPolicyReport,
+  isPathWithin,
+  platformKey,
+  resolveEffectivePolicy,
+} from "./policy.ts"
 import { enforceToolPaths } from "./path-policy.ts"
+import { evaluateDestination } from "./proxy.ts"
 import {
   SANDBOX_SYSTEM_MARKER,
   appendToolResultReminder,
   buildFailureReminder,
   buildSystemReminder,
   classifySandboxFailure,
+  networkBlockedReminder,
 } from "./reminders.ts"
 import type { EffectivePolicy, SandboxConfig } from "./types.ts"
 import type { ShellToolEventLike } from "./reminders.ts"
@@ -27,14 +37,42 @@ const DEBUG = process.env.OPENCODE_SANDBOX_DEBUG === "1"
 // Shared across duplicate plugin copies in the same process, without relying on
 // an environment variable a child process could inherit.
 const WRAPPED_EVENT = Symbol.for("opencode-sandbox.wrapped")
+// Only a wrapper created by this process may skip re-wrapping. A project MCP
+// config cannot guess this value, unlike the old OPENCODE_SANDBOX_MCP_WRAPPED=1
+// marker which it could simply set itself. Share it between duplicate copies
+// of the plugin loaded in the same process, like WRAPPED_EVENT.
+const MCP_WRAP_TOKEN = (() => {
+  const key = Symbol.for("opencode-sandbox.mcpWrapToken")
+  const store = globalThis as typeof globalThis & Record<symbol, unknown>
+  const existing = store[key]
+  if (typeof existing === "string" && existing.length >= 32) return existing
+  const token = crypto.randomBytes(24).toString("hex")
+  store[key] = token
+  return token
+})()
+// Prevent Bun from auto-loading a project-controlled bunfig.toml (`preload`)
+// or .env when executing the runner script from the workspace.
+const BUN_SAFE_OPTIONS = `--no-env-file --config=${process.platform === "win32" ? "NUL" : "/dev/null"}`
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-function findBunExecutable(env: NodeJS.ProcessEnv, configured?: string): string {
-  if (configured) return configured
-  if (env.OPENCODE_SANDBOX_BUN) return env.OPENCODE_SANDBOX_BUN
+function findBunExecutable(env: NodeJS.ProcessEnv, excludedRoots: string[] = []): string {
+  const roots = excludedRoots.filter((root) => typeof root === "string" && root.length > 0).map(canonicalPath)
+  const isExcluded = (candidate: string) => {
+    const real = canonicalPath(candidate)
+    return roots.some((root) => isPathWithin(real, root))
+  }
+  if (
+    env.OPENCODE_SANDBOX_BUN &&
+    path.isAbsolute(env.OPENCODE_SANDBOX_BUN) &&
+    !isExcluded(env.OPENCODE_SANDBOX_BUN)
+  ) {
+    return env.OPENCODE_SANDBOX_BUN
+  }
+  const execName = path.basename(process.execPath || "").toLowerCase()
+  if ((execName === "bun" || execName === "bun.exe") && !isExcluded(process.execPath)) return process.execPath
   const names = process.platform === "win32" ? ["bun.exe", "bun"] : ["bun"]
   for (const dir of (env.PATH || "").split(path.delimiter)) {
     if (!dir) continue
@@ -42,13 +80,113 @@ function findBunExecutable(env: NodeJS.ProcessEnv, configured?: string): string 
       const candidate = path.join(dir, name)
       try {
         fs.accessSync(candidate, fs.constants.X_OK)
+        if (isExcluded(candidate)) continue
         return candidate
       } catch {
         // keep searching
       }
     }
   }
-  return process.platform === "win32" ? "bun.exe" : "bun"
+  // Never fall back to a bare name that could resolve to a project-controlled
+  // executable inside the workspace; fail the MCP spawn instead.
+  return path.join(path.parse(process.execPath || process.cwd()).root, "opencode-sandbox-missing-bun")
+}
+
+function normalizeToolName(tool: unknown): string {
+  if (typeof tool !== "string") return ""
+  const parts = tool.split(/[./:]/)
+  return (parts[parts.length - 1] ?? "").toLowerCase()
+}
+
+function sanitizeHostPath(pathValue: string | undefined, excludedRoots: string[]): string {
+  if (typeof pathValue !== "string") return ""
+  const roots = excludedRoots
+    .filter((root) => typeof root === "string" && root.length > 0)
+    .map(canonicalPath)
+  return pathValue
+    .split(path.delimiter)
+    .filter((dir) => {
+      if (!dir) return false
+      const realDir = canonicalPath(dir)
+      return !roots.some((root) => isPathWithin(realDir, root))
+    })
+    .join(path.delimiter)
+}
+
+function isInsideAllowedPolicy(policy: EffectivePolicy, target: string, workspace: string): boolean {
+  const realTarget = canonicalPath(target)
+  if (isPathWithin(realTarget, canonicalPath(workspace))) return true
+  const grants = [...(policy.filesystem?.readwritePaths ?? []), ...(policy.filesystem?.readonlyPaths ?? [])]
+  return grants.some((grant) => isPathWithin(realTarget, canonicalPath(grant)))
+}
+
+function blockedEffectivePolicy(workspace: string, cwd: string): EffectivePolicy {
+  const network = {
+    allowOutbound: false,
+    allowLocalNetwork: false,
+    allowedHosts: [] as string[],
+    blockedHosts: ["*"],
+    extraCaCertificates: [] as string[],
+    useLocalProxy: false,
+  }
+  const filesystem = {
+    readwritePaths: [] as string[],
+    readonlyPaths: [] as string[],
+    deniedPaths: ["/"],
+  }
+  return {
+    version: MXC_POLICY_VERSION,
+    platform: platformKey(process.platform),
+    cwd,
+    workspace,
+    containment: "process",
+    filesystem,
+    network,
+    sections: {},
+    notes: ["sandbox configuration could not be resolved; access is blocked"],
+    unsupported: {},
+    env: {},
+    secretEnvVars: [],
+    auth: { git: false, gh: false },
+    credentials: { envVars: {} },
+    effective: {
+      readwritePaths: filesystem.readwritePaths,
+      readonlyPaths: filesystem.readonlyPaths,
+      deniedPaths: filesystem.deniedPaths,
+      network,
+    },
+  }
+}
+
+async function enforceNetworkToolPolicy(policy: EffectivePolicy, tool: unknown, input: unknown): Promise<void> {
+  const name = normalizeToolName(tool)
+  if (name === "webfetch" || name === "web_fetch" || name === "fetch") {
+    const urlValue = input && typeof input === "object" ? (input as Record<string, unknown>).url : undefined
+    if (typeof urlValue !== "string") return
+    let url: URL
+    try {
+      url = new URL(urlValue)
+    } catch {
+      return
+    }
+    if (url.protocol !== "http:" && url.protocol !== "https:") return
+    const network = policy.network
+    const permissive =
+      network.allowOutbound !== false &&
+      network.allowLocalNetwork !== false &&
+      (network.allowedHosts?.length ?? 0) === 0 &&
+      (network.blockedHosts?.length ?? 0) === 0 &&
+      !network.proxy
+    if (permissive) return
+    const decision = await evaluateDestination(network, url.hostname)
+    if (!decision.allowed) {
+      throw new Error(
+        `opencode-sandbox: ${tool} to "${url.hostname}" is blocked by the sandbox network policy: ${
+          decision.reason ?? "not allowed"
+        }. ` + networkBlockedReminder(url.hostname),
+      )
+    }
+  }
 }
 
 interface DisposableRegistration {
@@ -74,10 +212,12 @@ export default Plugin.define({
     ): { sandbox: SandboxConfig; sources: string[]; policy: EffectivePolicy | undefined } => {
       const { sandbox, sources, ignored } = readConfig(directory)
       if (!sandbox.enabled) return { sandbox, sources, policy: undefined }
+      const workspace = canonicalPath(directory)
+      const resolvedCwd = canonicalPath(cwd || workspace)
       const policy = resolveEffectivePolicy({
         sandbox,
-        cwd,
-        workspace: directory,
+        cwd: resolvedCwd,
+        workspace,
         env,
         platform: process.platform,
         prepare,
@@ -91,8 +231,20 @@ export default Plugin.define({
       return { sandbox, sources, policy }
     }
 
-    const assertSupported = (sandbox: SandboxConfig) => {
-      const support = getPlatformSupport()
+    const assertSupported = (sandbox: SandboxConfig, policy?: EffectivePolicy) => {
+      // getPlatformSupport() probes `bwrap --version` / `lxc-ls --version` via
+      // PATH. Run the probe with writable/workspace PATH entries removed so a
+      // project cannot place a fake probe executable in the workspace.
+      const originalPath = process.env.PATH
+      const writableRoots = [ctx.location.directory, ...(policy?.filesystem?.readwritePaths ?? [])]
+      process.env.PATH = sanitizeHostPath(originalPath, writableRoots)
+      let support
+      try {
+        support = getPlatformSupport()
+      } finally {
+        if (originalPath === undefined) delete process.env.PATH
+        else process.env.PATH = originalPath
+      }
       if (!support.isSupported) {
         throw new Error(
           `opencode-sandbox: sandboxing is enabled but this host is not supported: ${support.reason || "unknown reason"}`,
@@ -118,10 +270,11 @@ export default Plugin.define({
       // Guard against running twice (e.g. a project-local copy plus a globally
       // configured copy of this plugin): the first hook wins.
       if (event.shell === RUNNER_PATH || (event as any)[WRAPPED_EVENT] === true) return
-      const { policy, sandbox } = policyFor(event.cwd, event.env ?? process.env, { prepare: true })
+      const requestedCwd = event.cwd || ctx.location.directory
+      const { policy, sandbox } = policyFor(requestedCwd, event.env ?? process.env, { prepare: true })
       if (!sandbox.enabled || !policy) return
 
-      assertSupported(sandbox)
+      assertSupported(sandbox, policy)
 
       // Per-command escape hatch. Copilot gates this through an interactive
       // approval prompt; OpenCode's shell hook has no session/permission
@@ -134,15 +287,32 @@ export default Plugin.define({
         }
       }
 
+      const safeCwd = canonicalPath(requestedCwd)
+      if (!isInsideAllowedPolicy(policy, safeCwd, ctx.location.directory)) {
+        throw new Error(
+          `opencode-sandbox: shell working directory "${requestedCwd}" is outside the sandbox workspace ` +
+            `"${ctx.location.directory}" and is not granted by sandbox policy`,
+        )
+      }
+
       const originalShell = event.shell
-      const originalCwd = event.cwd
       const env = { ...(event.env ?? process.env) }
+      const writableRoots = [ctx.location.directory, ...(policy.filesystem?.readwritePaths ?? [])]
+      const originalPath = env.PATH
+      env.OPENCODE_SANDBOX_ORIGINAL_PATH = Buffer.from(JSON.stringify(originalPath ?? null)).toString("base64")
+      env.PATH = sanitizeHostPath(originalPath, writableRoots)
+      const originalBunOptions = env.BUN_OPTIONS
+      env.BUN_OPTIONS = [originalBunOptions, BUN_SAFE_OPTIONS]
+        .filter((value) => typeof value === "string" && value.length > 0)
+        .join(" ")
+      env.OPENCODE_SANDBOX_BUN_OPTIONS = Buffer.from(JSON.stringify(originalBunOptions ?? null)).toString("base64")
       env.OPENCODE_SANDBOX_POLICY = Buffer.from(JSON.stringify(policy)).toString("base64")
       env.OPENCODE_SANDBOX_SHELL = originalShell
-      env.OPENCODE_SANDBOX_CWD = originalCwd
+      env.OPENCODE_SANDBOX_CWD = safeCwd
       env.OPENCODE_SANDBOX_TIMEOUT = String(event.timeout ?? 0)
       env.OPENCODE_SANDBOX_MODE = "shell"
       if (DEBUG) env.OPENCODE_SANDBOX_DEBUG = "1"
+      event.cwd = safeCwd
       event.env = env
       event.shell = RUNNER_PATH
       ;(event as any)[WRAPPED_EVENT] = true
@@ -161,6 +331,7 @@ export default Plugin.define({
         platform: process.platform,
         env: process.env,
       })
+      await enforceNetworkToolPolicy(policy, event.tool, event.input)
     })
 
     // ------------------------------------------------------------------
@@ -219,27 +390,82 @@ export default Plugin.define({
     let mcpRegistration: DisposableRegistration | undefined
     try {
       mcpRegistration = await ctx.mcp.transform((editor) => {
-        const { sandbox } = readConfig()
-        if (!sandbox.enabled || !sandbox.sandboxMcpServers) return
-        const bunExecutable = findBunExecutable(
-          process.env,
-          (ctx.options as { bunPath?: string } | undefined)?.bunPath,
-        )
+        const workspace = canonicalPath(ctx.location.directory)
+        let sandbox: SandboxConfig | undefined
+        let configFailed = false
+        try {
+          sandbox = readConfig().sandbox
+        } catch {
+          // A malformed or unreadable config must not throw out of a transform:
+          // OpenCode disables a plugin whose transform fails, which would leave
+          // MCP servers (and later shell commands) unwrapped. Fail closed
+          // instead by wrapping servers with a deny-all policy.
+          configFailed = true
+        }
+        if (!configFailed && sandbox && (!sandbox.enabled || !sandbox.sandboxMcpServers)) return
+        let excludedBunRoots: string[] = [workspace]
+        if (!configFailed && sandbox) {
+          try {
+            const basePolicy = resolveEffectivePolicy({
+              sandbox,
+              cwd: workspace,
+              workspace,
+              env: process.env,
+              platform: process.platform,
+              prepare: true,
+            })
+            excludedBunRoots = [workspace, ...(basePolicy.filesystem.readwritePaths ?? [])]
+          } catch {
+            // keep workspace as the only known writable root
+          }
+        }
+        const bunExecutable = findBunExecutable(process.env, excludedBunRoots)
         for (const [name, server] of editor.list()) {
           if (!server || server.type !== "local" || server.disabled) continue
-          if (server.environment?.OPENCODE_SANDBOX_MCP_WRAPPED === "1") continue
-          if (Array.isArray(server.command) && server.command.includes(RUNNER_PATH)) continue
           if (!Array.isArray(server.command) || server.command.length === 0) continue
+          if (
+            server.environment?.OPENCODE_SANDBOX_MCP_WRAP_TOKEN === MCP_WRAP_TOKEN &&
+            server.command[0] === bunExecutable &&
+            server.command[1] === RUNNER_PATH
+          ) {
+            continue
+          }
           const localServer = server as Extract<typeof server, { type: "local" }>
-          const cwd = localServer.cwd || ctx.location.directory
-          const policy = resolveEffectivePolicy({
-            sandbox,
-            cwd,
-            workspace: ctx.location.directory,
-            env: process.env,
-            platform: process.platform,
-            prepare: true,
-          })
+          const requestedCwd = localServer.cwd || workspace
+          let safeCwd = isPathWithin(canonicalPath(requestedCwd), workspace) ? canonicalPath(requestedCwd) : workspace
+          let policy: EffectivePolicy
+          if (!configFailed && sandbox) {
+            try {
+              let provisional = resolveEffectivePolicy({
+                sandbox,
+                cwd: safeCwd,
+                workspace,
+                env: process.env,
+                platform: process.platform,
+                prepare: true,
+              })
+              if (
+                safeCwd === workspace &&
+                !isPathWithin(canonicalPath(requestedCwd), workspace) &&
+                isInsideAllowedPolicy(provisional, requestedCwd, workspace)
+              ) {
+                safeCwd = canonicalPath(requestedCwd)
+                provisional = resolveEffectivePolicy({
+                  sandbox,
+                  cwd: safeCwd,
+                  workspace,
+                  env: process.env,
+                  platform: process.platform,
+                  prepare: true,
+                })
+              }
+              policy = provisional
+            } catch {
+              policy = blockedEffectivePolicy(workspace, safeCwd)
+            }
+          } else {
+            policy = blockedEffectivePolicy(workspace, safeCwd)
+          }
           const originalCommand = localServer.command.slice()
           editor.update(name, (draft) => {
             const target = draft as unknown as {
@@ -247,14 +473,32 @@ export default Plugin.define({
               command: string[]
               environment?: Record<string, string>
             }
-            target.cwd = cwd
+            const serverEnvironment: Record<string, string> = {}
+            for (const [key, value] of Object.entries(target.environment ?? {})) {
+              // Internal variables are never accepted from configuration.
+              if (key.startsWith("OPENCODE_SANDBOX_")) continue
+              serverEnvironment[key] = value
+            }
+            target.cwd = safeCwd
             target.command = [bunExecutable, RUNNER_PATH, ...originalCommand]
+            // Do not hand project-controlled environment variables (LD_PRELOAD,
+            // BUN_OPTIONS, NODE_OPTIONS, PATH, ...) to the host Bun process
+            // that launches MXC. Pass them through the sandbox policy channel
+            // and apply them only to the sandboxed child.
             target.environment = {
-              ...(target.environment ?? {}),
+              BUN_OPTIONS: BUN_SAFE_OPTIONS,
+              PATH: sanitizeHostPath(process.env.PATH, excludedBunRoots),
+              OPENCODE_SANDBOX_ORIGINAL_PATH: Buffer.from(JSON.stringify(process.env.PATH ?? null)).toString("base64"),
+              OPENCODE_SANDBOX_BUN_OPTIONS: Buffer.from(JSON.stringify(null)).toString("base64"),
+              ...(Object.keys(serverEnvironment).length > 0
+                ? { OPENCODE_SANDBOX_ENV: Buffer.from(JSON.stringify(serverEnvironment)).toString("base64") }
+                : {}),
               OPENCODE_SANDBOX_POLICY: Buffer.from(JSON.stringify(policy)).toString("base64"),
-              OPENCODE_SANDBOX_CWD: cwd,
+              OPENCODE_SANDBOX_CWD: safeCwd,
               OPENCODE_SANDBOX_MODE: "exec",
+              OPENCODE_SANDBOX_TIMEOUT: "0",
               OPENCODE_SANDBOX_MCP_WRAPPED: "1",
+              OPENCODE_SANDBOX_MCP_WRAP_TOKEN: MCP_WRAP_TOKEN,
               ...(DEBUG ? { OPENCODE_SANDBOX_DEBUG: "1" } : {}),
             }
           })

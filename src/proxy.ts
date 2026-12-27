@@ -63,11 +63,68 @@ function normalizeHost(host: unknown): string {
   return stripBrackets(String(host || "").trim().toLowerCase()).replace(/\.$/, "")
 }
 
+function parseIPv6Groups(value: string): number[] | undefined {
+  const raw = stripBrackets(value).split("%")[0]!
+  if (net.isIP(raw) !== 6) return undefined
+  let text = raw.toLowerCase()
+  const v4Match = /(\d+\.\d+\.\d+\.\d+)$/.exec(text)
+  if (v4Match) {
+    const octets = v4Match[1]!.split(".").map(Number)
+    if (octets.length !== 4 || octets.some((o) => !Number.isInteger(o) || o < 0 || o > 255)) return undefined
+    const hi = ((octets[0]! << 8) | octets[1]!).toString(16)
+    const lo = ((octets[2]! << 8) | octets[3]!).toString(16)
+    text = text.slice(0, text.length - v4Match[1]!.length) + `${hi}:${lo}`
+  }
+  const doubleColon = text.indexOf("::")
+  let parts: string[]
+  if (doubleColon !== -1) {
+    const left = text.slice(0, doubleColon)
+    const right = text.slice(doubleColon + 2)
+    const head = left ? left.split(":") : []
+    const tail = right ? right.split(":") : []
+    const missing = 8 - head.length - tail.length
+    if (missing < 0) return undefined
+    parts = [...head, ...Array<string>(missing).fill("0"), ...tail]
+  } else {
+    parts = text.split(":")
+  }
+  if (parts.length !== 8) return undefined
+  const groups: number[] = []
+  for (const part of parts) {
+    if (part === "") return undefined
+    const parsed = Number.parseInt(part, 16)
+    if (!Number.isInteger(parsed) || parsed < 0 || parsed > 0xffff) return undefined
+    groups.push(parsed)
+  }
+  return groups
+}
+
+function isIPv4MappedGroups(groups: number[]): boolean {
+  return (
+    groups.length === 8 &&
+    groups[0] === 0 &&
+    groups[1] === 0 &&
+    groups[2] === 0 &&
+    groups[3] === 0 &&
+    groups[4] === 0 &&
+    groups[5] === 0xffff
+  )
+}
+
+function ipv4FromGroups(groups: number[]): string {
+  const hi = groups[6]!
+  const lo = groups[7]!
+  return `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`
+}
+
 function normalizeAddress(ip: unknown): string {
-  const value = stripBrackets(String(ip || "").trim().toLowerCase())
-  if (value.startsWith("::ffff:")) {
-    const rest = value.slice("::ffff:".length)
-    if (net.isIP(rest) === 4) return rest
+  let value = stripBrackets(String(ip || "").trim().toLowerCase())
+  const zone = value.indexOf("%")
+  if (zone !== -1) value = value.slice(0, zone)
+  const groups = parseIPv6Groups(value)
+  if (groups) {
+    if (isIPv4MappedGroups(groups)) return ipv4FromGroups(groups)
+    return groups.map((group) => group.toString(16)).join(":")
   }
   return value
 }
@@ -129,7 +186,10 @@ function isLoopbackAddress(address: string): boolean {
   const family = net.isIP(value)
   if (family === 4) return value.startsWith("127.") || value === "0.0.0.0"
   if (family === 6) {
-    return value === "::1" || value === "0:0:0:0:0:0:0:1" || value === "::"
+    const groups = parseIPv6Groups(value)
+    if (!groups) return false
+    if (!groups.slice(0, 7).every((group) => group === 0)) return false
+    return groups[7] === 0 || groups[7] === 1
   }
   return false
 }
@@ -148,8 +208,14 @@ function isPrivateAddress(address: string): boolean {
     return false
   }
   if (family === 6) {
-    return value.startsWith("fc") || value.startsWith("fd") || value.startsWith("fe8") || value.startsWith("fe9") ||
-      value.startsWith("fea") || value.startsWith("feb")
+    const groups = parseIPv6Groups(value)
+    if (!groups) return false
+    const first = groups[0]!
+    // fc00::/7 (unique local), fe80::/10 (link local), fec0::/10 (site local)
+    if ((first & 0xfe00) === 0xfc00) return true
+    if ((first & 0xffc0) === 0xfe80) return true
+    if ((first & 0xffc0) === 0xfec0) return true
+    return false
   }
   return false
 }
@@ -283,6 +349,36 @@ function parseConnectTarget(authority: string): { host: string; port: number } {
   return { host: value.slice(0, idx), port: Number(value.slice(idx + 1)) || 443 }
 }
 
+function createPinnedLookup(host: string, addresses: string[]) {
+  return (
+    _hostname: string,
+    options: { all?: boolean } | ((...args: any[]) => void),
+    callback?: (...args: any[]) => void,
+  ) => {
+    let cb = callback
+    let opts: { all?: boolean } = options as { all?: boolean }
+    if (typeof options === "function") {
+      cb = options as (...args: any[]) => void
+      opts = {}
+    }
+    if (!cb) return
+    const entries = addresses.map((address) => ({
+      address,
+      family: net.isIP(address) as 4 | 6,
+    }))
+    if (opts?.all) {
+      cb(null, entries)
+    } else {
+      const first = entries[0]
+      if (!first) {
+        cb(new Error(`no resolved address for ${host}`))
+        return
+      }
+      cb(null, first.address, first.family)
+    }
+  }
+}
+
 function responseText(status: number, reason: string, message: string): string {
   return `HTTP/1.1 ${status} ${reason}\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\nContent-Length: ${Buffer.byteLength(message)}\r\n\r\n${message}`
 }
@@ -393,17 +489,24 @@ export async function startSandboxProxy({
           return
         }
 
-        const targetHost = decision.addresses[0] || host
-        const upstreamSocket = net.connect({ host: targetHost, port }, () => {
-          if (clientSocket.destroyed) {
-            upstreamSocket.destroy()
-            return
-          }
-          clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n")
-          if (head?.length) upstreamSocket.write(head)
-          upstreamSocket.pipe(clientSocket)
-          clientSocket.pipe(upstreamSocket)
-        })
+        const upstreamSocket = net.connect(
+          {
+            host,
+            port,
+            lookup: createPinnedLookup(host, decision.addresses) as any,
+            autoSelectFamily: true,
+          },
+          () => {
+            if (clientSocket.destroyed) {
+              upstreamSocket.destroy()
+              return
+            }
+            clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n")
+            if (head?.length) upstreamSocket.write(head)
+            upstreamSocket.pipe(clientSocket)
+            clientSocket.pipe(upstreamSocket)
+          },
+        )
         const destroyBoth = () => {
           upstreamSocket.destroy()
           clientSocket.destroy()
@@ -479,10 +582,14 @@ export async function startSandboxProxy({
         }
 
         const targetRequest = target.protocol === "https:" ? https.request : http.request
+        // Resolve only through the addresses that passed evaluateDestination,
+        // so a second DNS lookup (rebinding) cannot move the connection to a
+        // blocked or loopback address.
         const proxyRequest = targetRequest(
           {
             host,
             port,
+            lookup: createPinnedLookup(host, decision.addresses) as any,
             method: request.method,
             path: target.pathname + target.search,
             headers,

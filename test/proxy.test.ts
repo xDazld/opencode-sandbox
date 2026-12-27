@@ -120,6 +120,26 @@ test("allowedHosts supports exact names, strict wildcards, IPs and CIDRs and ove
   assert.equal(noAutoLocal.allowed, false)
 })
 
+test("evaluateDestination recognizes IPv4-mapped IPv6 forms for loopback and block rules", async () => {
+  for (const host of ["::ffff:127.0.0.1", "::ffff:7f00:1", "0:0:0:0:0:ffff:7f00:1"]) {
+    const loopback = await evaluateDestination({ ...baseNetwork, allowLocalNetwork: false }, host)
+    assert.equal(loopback.allowed, false, host)
+    assert.match(loopback.reason ?? "", /allowLocalNetwork/)
+  }
+  const blocked = await evaluateDestination(
+    { ...baseNetwork, blockedHosts: ["127.0.0.1"] },
+    "::ffff:7f00:1",
+  )
+  assert.equal(blocked.allowed, false)
+  assert.match(blocked.reason ?? "", /blockedHosts/)
+  const privateBlocked = await evaluateDestination(
+    { ...baseNetwork, blockedHosts: ["10.0.0.0/8"] },
+    "::ffff:a00:1",
+  )
+  assert.equal(privateBlocked.allowed, false)
+  assert.match(privateBlocked.reason ?? "", /blockedHosts/)
+})
+
 test("parseHostRule parses hostnames, wildcards, IPs and CIDRs", () => {
   assert.deepEqual(parseHostRule("example.com"), { type: "domain", host: "example.com", raw: "example.com" })
   assert.equal(parseHostRule("*.example.com").type, "wildcard")

@@ -108,6 +108,48 @@ function statIsFile(p: string): boolean {
   }
 }
 
+function statIsRealDirectory(p: string): boolean {
+  try {
+    const stat = fs.lstatSync(p)
+    return stat.isDirectory() && !stat.isSymbolicLink()
+  } catch {
+    return false
+  }
+}
+
+function readRegularFileText(file: string): string | undefined {
+  try {
+    if (!fs.lstatSync(file).isFile()) return undefined
+    return fs.readFileSync(file, "utf8")
+  } catch {
+    return undefined
+  }
+}
+
+export function canonicalPath(input: string): string {
+  const resolved = path.resolve(input)
+  return realpathIfPossible(resolved) ?? resolved
+}
+
+export function isPathWithin(target: string, root: string, platform: NodeJS.Platform = process.platform): boolean {
+  const normalize = (value: string) => {
+    const resolved = path.resolve(value)
+    const trimmed =
+      resolved.length > 1 && (resolved.endsWith(path.sep) || (platform === "win32" && resolved.endsWith("/")))
+        ? resolved.replace(/[\\/]+$/, "")
+        : resolved
+    return platform === "win32" ? trimmed.toLowerCase() : trimmed
+  }
+  const t = normalize(target)
+  const r = normalize(root)
+  if (t === r) return true
+  if (r === path.parse(r).root) return t.startsWith(r)
+  if (platform === "win32") {
+    return t.startsWith(r + "\\") || t.startsWith(r + "/")
+  }
+  return t.startsWith(r + "/")
+}
+
 /**
  * Walk up from `cwd` to find a git repository.
  * @returns {{ repoRoot: string, gitDir: string } | undefined}
@@ -143,22 +185,62 @@ export function findGitRepo(cwd: string): { repoRoot: string; gitDir: string } |
   }
 }
 
-function readGitCoreHooksPath(gitDir: string): string | undefined {
-  try {
-    const text = fs.readFileSync(path.join(gitDir, "config"), "utf8")
-    let inCore = false
-    for (const line of text.split(/\r?\n/)) {
-      const section = /^\s*\[([^\]]+)\]\s*$/.exec(line)
-      if (section) {
-        inCore = section[1].trim().toLowerCase() === "core"
-        continue
-      }
-      if (!inCore) continue
-      const kv = /^\s*hooksPath\s*=\s*(.+?)\s*$/i.exec(line)
-      if (kv) return kv[1]
+function readGitCoreConfigValue(gitDir: string, key: string): string | undefined {
+  const text = readRegularFileText(path.join(gitDir, "config"))
+  if (text === undefined) return undefined
+  let inCore = false
+  const matcher = new RegExp(`^\\s*${key}\\s*=\\s*(.+?)\\s*$`, "i")
+  for (const line of text.split(/\r?\n/)) {
+    const section = /^\s*\[([^\]]+)\]\s*$/.exec(line)
+    if (section) {
+      inCore = section[1].trim().toLowerCase() === "core"
+      continue
     }
-  } catch {
-    // no config
+    if (!inCore) continue
+    const kv = matcher.exec(line)
+    if (kv) return kv[1]
+  }
+  return undefined
+}
+
+function readGitCoreHooksPath(gitDir: string): string | undefined {
+  return readGitCoreConfigValue(gitDir, "hooksPath")
+}
+
+/**
+ * Validate that a discovered Git directory is either inside the repository
+ * root or is the private metadata directory of a real linked worktree whose
+ * back-pointer names this worktree's `.git`. A repository-controlled `.git`
+ * file must never be able to grant access to an arbitrary host directory.
+ */
+function validateGitRepo(repo: { repoRoot: string; gitDir: string }): { repoRoot: string; gitDir: string } | undefined {
+  const repoRoot = canonicalPath(repo.repoRoot)
+  const gitDir = canonicalPath(repo.gitDir)
+  if (!statIsDirectory(repoRoot) || !statIsDirectory(gitDir)) return undefined
+  if (gitDir === repoRoot) return undefined
+  if (isPathWithin(gitDir, repoRoot)) return { repoRoot, gitDir }
+
+  const dotGit = path.join(repoRoot, ".git")
+  if (!statIsFile(dotGit)) return undefined
+  const dotGitReal = canonicalPath(dotGit)
+
+  // Linked worktree: `<gitDir>/gitdir` points back to this worktree's `.git`.
+  const backPointer = readRegularFileText(path.join(gitDir, "gitdir"))
+  if (backPointer) {
+    const pointer = backPointer.trim()
+    if (pointer) {
+      const pointedAt = canonicalPath(path.resolve(gitDir, pointer))
+      if (pointedAt === dotGitReal && statIsFile(path.join(gitDir, "commondir"))) {
+        return { repoRoot, gitDir }
+      }
+    }
+  }
+
+  // Submodule: the module gitdir has `core.worktree` pointing at this checkout.
+  const worktree = readGitCoreConfigValue(gitDir, "worktree")
+  if (worktree) {
+    const configuredRoot = canonicalPath(path.resolve(gitDir, worktree))
+    if (configuredRoot === repoRoot) return { repoRoot, gitDir }
   }
   return undefined
 }
@@ -281,8 +363,15 @@ export function discoverOpenCodePaths(
 
   const readwriteCandidates = [path.join(tempRoot, "opencode")]
   const readwritePaths: string[] = []
+  const realTempRoot = canonicalPath(tempRoot)
   for (const candidate of readwriteCandidates) {
-    if (statIsDirectory(candidate)) readwritePaths.push(path.resolve(candidate))
+    // The temp root is itself writable, so a sandboxed process could replace
+    // this directory with a symlink to a host directory. Never follow a
+    // symlink (or escape the temp root) when discovering it.
+    if (!statIsRealDirectory(candidate)) continue
+    const real = canonicalPath(candidate)
+    if (!isPathWithin(real, realTempRoot) || real === realTempRoot) continue
+    readwritePaths.push(real)
   }
 
   return {
@@ -506,8 +595,9 @@ export function resolveEffectivePolicy({
   prepare?: boolean
 }): EffectivePolicy {
   const pkey = platformKey(platform)
-  const resolvedCwd = path.resolve(cwd || process.cwd())
-  const resolvedWorkspace = path.resolve(workspace || resolvedCwd)
+  const resolvedCwd = canonicalPath(cwd || process.cwd())
+  const resolvedWorkspace = canonicalPath(workspace || resolvedCwd)
+  const cwdWithinWorkspace = isPathWithin(resolvedCwd, resolvedWorkspace, platform)
   const notes: string[] = []
   const sections: Record<string, unknown> = {}
 
@@ -520,57 +610,75 @@ export function resolveEffectivePolicy({
   const readonlyPaths: string[] = []
   const deniedPaths: string[] = []
 
-  // Working directory and git repository grants.
+  // Working directory and git repository grants. A command's working
+  // directory is agent-controlled (OpenCode's shell tool has a `workdir`
+  // input), so only grant it when it is the workspace or inside it. Never let
+  // a workdir outside the workspace, or a repository `.git` pointer, widen
+  // the sandbox.
   if (sandbox.addCurrentWorkingDirectory) {
-    if (existingPath(resolvedCwd)) {
+    if (!existingPath(resolvedCwd)) {
+      notes.push(`working directory does not exist: ${resolvedCwd}`)
+    } else if (!cwdWithinWorkspace) {
+      notes.push(`working directory "${resolvedCwd}" is outside the workspace "${resolvedWorkspace}"; not granted`)
+    } else {
       addPath(readwritePaths, resolvedCwd)
       sections.workingDirectory = { readwritePaths: [resolvedCwd] }
-    } else {
-      notes.push(`working directory does not exist: ${resolvedCwd}`)
     }
-    const repo = findGitRepo(resolvedCwd)
+    const repo = existingPath(resolvedCwd) && cwdWithinWorkspace ? findGitRepo(resolvedCwd) : undefined
     if (repo) {
-      const gitGrants: { readonlyPaths: string[]; readwritePaths: string[] } = { readonlyPaths: [], readwritePaths: [] }
-      // Only the repository above the working directory is read-only. When
-      // cwd is the repository root, adding it to both lists could make MXC
-      // apply the read-only mount to the working directory itself.
-      if (repo.repoRoot !== resolvedCwd) {
-        addPath(readonlyPaths, repo.repoRoot)
-        addPath(gitGrants.readonlyPaths, repo.repoRoot)
-      }
-      addPath(readwritePaths, repo.gitDir)
-      addPath(gitGrants.readwritePaths, repo.gitDir)
-
-      // Git config, hooks and repository-controlled settings are read-only:
-      // git outside the sandbox executes programs those files name.
-      const locked: string[] = [path.join(repo.gitDir, "config"), path.join(repo.gitDir, "hooks")]
-      const hooksPath = readGitCoreHooksPath(repo.gitDir)
-      if (hooksPath) {
-        locked.push(path.resolve(repo.repoRoot, hooksPath))
-        locked.push(path.resolve(repo.gitDir, hooksPath))
-      }
-      const worktreesDir = path.join(repo.gitDir, "worktrees")
-      if (existingPath(worktreesDir)) addPath(gitGrants.readonlyPaths, worktreesDir)
-      for (const rel of [
-        ".github/copilot/settings.json",
-        ".github/copilot/settings.local.json",
-        ".claude/settings.json",
-        ".claude/settings.local.json",
-      ]) {
-        const candidate = path.join(repo.repoRoot, rel)
-        if (existingPath(candidate)) locked.push(candidate)
-      }
-      for (const candidate of locked) {
-        if (existingPath(candidate)) {
-          addPath(readonlyPaths, candidate)
-          addPath(gitGrants.readonlyPaths, candidate)
+      const safeRepo = validateGitRepo(repo)
+      if (!safeRepo) {
+        notes.push(`git metadata for "${repo.repoRoot}" was not granted because it points outside the workspace`)
+      } else {
+        const { repoRoot, gitDir } = safeRepo
+        const gitGrants: { readonlyPaths: string[]; readwritePaths: string[] } = { readonlyPaths: [], readwritePaths: [] }
+        // Only the repository above the working directory is read-only. When
+        // cwd is the repository root, adding it to both lists could make MXC
+        // apply the read-only mount to the working directory itself.
+        if (repoRoot !== resolvedCwd) {
+          addPath(readonlyPaths, repoRoot)
+          addPath(gitGrants.readonlyPaths, repoRoot)
         }
-      }
-      sections.git = {
-        repoRoot: repo.repoRoot,
-        gitDir: repo.gitDir,
-        readonlyPaths: dedupePaths(gitGrants.readonlyPaths),
-        readwritePaths: dedupePaths(gitGrants.readwritePaths),
+        addPath(readwritePaths, gitDir)
+        addPath(gitGrants.readwritePaths, gitDir)
+
+        // Git config, hooks and repository-controlled settings are read-only:
+        // git outside the sandbox executes programs those files name. Lock
+        // only paths inside the validated repository/git metadata so a
+        // repository-controlled `core.hooksPath` cannot turn into an
+        // arbitrary host read grant.
+        const locked: string[] = [path.join(gitDir, "config"), path.join(gitDir, "hooks")]
+        const hooksPath = readGitCoreHooksPath(gitDir)
+        if (hooksPath) {
+          for (const candidate of [path.resolve(repoRoot, hooksPath), path.resolve(gitDir, hooksPath)]) {
+            if (isPathWithin(candidate, repoRoot) || isPathWithin(candidate, gitDir)) locked.push(candidate)
+          }
+        }
+        const worktreesDir = path.join(gitDir, "worktrees")
+        if (existingPath(worktreesDir)) locked.push(worktreesDir)
+        for (const rel of [
+          ".github/copilot/settings.json",
+          ".github/copilot/settings.local.json",
+          ".claude/settings.json",
+          ".claude/settings.local.json",
+        ]) {
+          const candidate = path.join(repoRoot, rel)
+          if (existingPath(candidate)) locked.push(candidate)
+        }
+        for (const candidate of locked) {
+          const real = canonicalPath(candidate)
+          if (!isPathWithin(real, repoRoot) && !isPathWithin(real, gitDir)) continue
+          if (existingPath(candidate)) {
+            addPath(readonlyPaths, real)
+            addPath(gitGrants.readonlyPaths, real)
+          }
+        }
+        sections.git = {
+          repoRoot,
+          gitDir,
+          readonlyPaths: dedupePaths(gitGrants.readonlyPaths),
+          readwritePaths: dedupePaths(gitGrants.readwritePaths),
+        }
       }
     }
   }

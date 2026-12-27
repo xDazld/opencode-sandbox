@@ -1,4 +1,4 @@
-#!/usr/bin/env bun
+#!/usr/bin/env -S bun --no-env-file --config=/dev/null
 /**
  * Sandbox launcher used by the OpenCode plugin.
  *
@@ -21,6 +21,7 @@ import type { SandboxPolicy } from "@microsoft/mxc-sdk"
 import { prepareExtraCaCertificates } from "./ca.ts"
 import type { ExtraCaBundle } from "./ca.ts"
 import { applyGitConfigEnv, prepareGitConfig } from "./git-config.ts"
+import { checkPathAccess } from "./path-policy.ts"
 import { startSandboxProxy } from "./proxy.ts"
 import type { SandboxProxy } from "./proxy.ts"
 import type { EffectiveNetworkPolicy, EffectivePolicy } from "./types.ts"
@@ -61,12 +62,31 @@ export function shellArgsFor(shellPath: string, command: string, _platform: Node
   return ["-c", command]
 }
 
-function readChildEnv(policy: EffectivePolicy): Record<string, string> {
+function restoreChildStringEnv(childEnv: Record<string, string>, key: string, internalName: string): void {
+  const encoded = process.env[internalName]
+  if (encoded === undefined) return
+  try {
+    const original = JSON.parse(Buffer.from(encoded, "base64").toString("utf8"))
+    if (typeof original === "string") childEnv[key] = original
+    else delete childEnv[key]
+  } catch {
+    delete childEnv[key]
+  }
+}
+
+function readChildEnv(policy: EffectivePolicy, extraEnv?: Record<string, string>): Record<string, string> {
   const childEnv: Record<string, string> = {}
   for (const [key, value] of Object.entries(process.env)) {
     if (value === undefined) continue
     if (key.startsWith(INTERNAL_PREFIX)) continue
     childEnv[key] = value
+  }
+  restoreChildStringEnv(childEnv, "PATH", "OPENCODE_SANDBOX_ORIGINAL_PATH")
+  restoreChildStringEnv(childEnv, "BUN_OPTIONS", "OPENCODE_SANDBOX_BUN_OPTIONS")
+  if (extraEnv) {
+    for (const [key, value] of Object.entries(extraEnv)) {
+      if (typeof value === "string") childEnv[key] = value
+    }
   }
   for (const name of policy.secretEnvVars ?? []) {
     delete childEnv[name]
@@ -75,6 +95,25 @@ function readChildEnv(policy: EffectivePolicy): Record<string, string> {
     childEnv[key] = value
   }
   return childEnv
+}
+
+function decodeExtraEnv(encoded: string | undefined): Record<string, string> | undefined {
+  if (!encoded) return undefined
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(Buffer.from(encoded, "base64").toString("utf8"))
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    fail(`could not decode sandbox environment: ${message}`)
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    fail("could not decode sandbox environment: expected an object")
+  }
+  const env: Record<string, string> = {}
+  for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+    if (typeof value === "string") env[key] = value
+  }
+  return env
 }
 
 function signalExitCode(signal: NodeJS.Signals | null): number {
@@ -101,6 +140,15 @@ async function main() {
   const mode = process.env.OPENCODE_SANDBOX_MODE || "shell"
   const containment = policy.containment && policy.containment !== "process" ? policy.containment : "process"
 
+  const cwdAccess = checkPathAccess(policy, cwd, "read", {
+    cwd,
+    platform: process.platform,
+    env: process.env,
+  })
+  if (!cwdAccess.allowed) {
+    fail(`working directory "${cwd}" is not accessible in the sandbox: ${cwdAccess.reason ?? "not granted by policy"}`)
+  }
+
   let argv: string[]
   if (mode === "exec") {
     argv = process.argv.slice(2)
@@ -121,7 +169,10 @@ async function main() {
     fail(`sandboxing is enabled but this host is not supported: ${support.reason || "unknown reason"}`)
   }
 
-  const childEnv = readChildEnv(policy)
+  const childEnv = readChildEnv(
+    policy,
+    mode === "exec" ? decodeExtraEnv(process.env.OPENCODE_SANDBOX_ENV) : undefined,
+  )
   let ca: ExtraCaBundle | undefined
   let proxy: SandboxProxy | undefined
   const cleanup = () => {
@@ -176,6 +227,8 @@ async function main() {
 
     const gitConfig = prepareGitConfig({
       cwd,
+      workspace: policy.workspace,
+      blockedRoots: policy.filesystem?.readwritePaths ?? [],
       env: process.env,
       authGit: policy.auth?.git === true,
     })
