@@ -186,6 +186,16 @@ When `allowDevToolAccess` is on:
 
 With `addCurrentWorkingDirectory: false`, all automatic working-directory and git grants are suppressed.
 
+OpenCode runtime paths (the OpenCode equivalents of Copilot’s own automatic grants):
+- **Read-only:**
+  - `$XDG_DATA_HOME/opencode/log` (default `~/.local/share/opencode/log`)
+  - `$XDG_DATA_HOME/opencode/tool-output`
+  - `$XDG_DATA_HOME/opencode/shell`
+  - personal skill directories: `$XDG_CONFIG_HOME/opencode/skill`, `$XDG_CONFIG_HOME/opencode/skills`, `~/.claude/skills`, `~/.agents/skills`
+- **Read/write:** `$TMPDIR/opencode` (OpenCode’s temp/session files directory) when it exists.
+- **Deliberately not granted:** `auth.json`, `opencode.db`, `service.json`, the OpenCode plugin cache, and the rest of the OpenCode data/config directories. Only the specific non-secret runtime paths above are exposed, so the sandbox cannot read OpenCode credentials or session history directly.
+- These grants are applied automatically, independent of `allowTempStorage` (the temp/session files directory is treated like Copilot’s separate session files directory).
+
 ### Per-command bypass
 
 Copilot's bypass is an interactive approval prompt. OpenCode's shell hook has no session or permission context, so this plugin's bypass is an explicit opt-in marker:
@@ -305,6 +315,7 @@ Network:
 | Git config/hooks/settings lock | ✅ (including `core.hooksPath`) |
 | Host Git config isolation + host author identity restoration when `auth.git` is on | ✅ `GIT_CONFIG_GLOBAL` + `GIT_CONFIG_*` env entries, no extra dependencies |
 | Temp directory grant / opt-out | ✅ |
+| OpenCode-specific runtime paths (logs, personal skills, session files) | ✅ logs/tool-output/shell and personal skill dirs read-only; `$TMPDIR/opencode` read/write; `auth.json`/`opencode.db`/plugin cache not granted |
 | Dev-tool PATH/toolchain discovery | ✅ (MXC helper + Copilot env var list) |
 | Shared build cache grants | ✅ common caches |
 | User read-write / read-only / denied paths | ✅ |
@@ -391,8 +402,8 @@ npm test
 ```
 
 The test suite includes:
-- Unit tests for config merging/validation, path expansion, policy assembly, path enforcement, host-rule evaluation, the local filtering proxy (including host rules, upstream CONNECT chaining, upstream credentials, and CA bundle validation), Git config isolation/identity restoration, and model-facing sandbox reminders.
-- Real end-to-end tests that invoke the OpenCode plugin hook and then run commands through the MXC launcher on the host (when MXC is supported), covering filesystem denial, missing denied paths, network denial, host allow/block rules through the proxy, restored Git identity, exec/MCP mode, and timeout reporting.
+- Unit tests for config merging/validation, path expansion, policy assembly, OpenCode runtime-path discovery, path enforcement, host-rule evaluation, the local filtering proxy (including host rules, upstream CONNECT chaining, upstream credentials, and CA bundle validation), Git config isolation/identity restoration, and model-facing sandbox reminders.
+- Real end-to-end tests that invoke the OpenCode plugin hook and then run commands through the MXC launcher on the host (when MXC is supported), covering filesystem denial, missing denied paths, OpenCode runtime path read/write/secrets exclusion, network denial, host allow/block rules through the proxy, restored Git identity, exec/MCP mode, and timeout reporting.
 
 Manual CLI sanity checks:
 

@@ -239,6 +239,49 @@ export function discoverUserProfilePaths(env, platform = process.platform) {
 }
 
 /**
+ * OpenCode-specific runtime paths, the equivalents of Copilot's own automatic
+ * grants (session logs/images, process logs, personal skill directories and
+ * the session files directory):
+ *   - read-only: OpenCode log, tool-output and shell output directories, and
+ *     personal skill directories discovered by OpenCode
+ *   - read/write: OpenCode's temp/session files directory (`<tmp>/opencode`)
+ *
+ * Secrets such as `auth.json`, `opencode.db`, `service.json` and the plugin
+ * cache are deliberately NOT granted.
+ */
+export function discoverOpenCodePaths(env = process.env, platform = process.platform) {
+  const home = env.HOME || os.homedir()
+  const configHome = env.XDG_CONFIG_HOME || path.join(home, ".config")
+  const dataHome = env.XDG_DATA_HOME || path.join(home, ".local", "share")
+  const tempRoot = env.TMPDIR || env.TMP || env.TEMP || os.tmpdir()
+
+  const readonlyCandidates = [
+    path.join(dataHome, "opencode", "log"),
+    path.join(dataHome, "opencode", "tool-output"),
+    path.join(dataHome, "opencode", "shell"),
+    path.join(configHome, "opencode", "skill"),
+    path.join(configHome, "opencode", "skills"),
+    path.join(home, ".claude", "skills"),
+    path.join(home, ".agents", "skills"),
+  ]
+  const readonlyPaths = []
+  for (const candidate of readonlyCandidates) {
+    if (statIsDirectory(candidate) || statIsFile(candidate)) readonlyPaths.push(path.resolve(candidate))
+  }
+
+  const readwriteCandidates = [path.join(tempRoot, "opencode")]
+  const readwritePaths = []
+  for (const candidate of readwriteCandidates) {
+    if (statIsDirectory(candidate)) readwritePaths.push(path.resolve(candidate))
+  }
+
+  return {
+    readonlyPaths: dedupePaths(readonlyPaths, platform),
+    readwritePaths: dedupePaths(readwritePaths, platform),
+  }
+}
+
+/**
  * Shared build/tool caches that Copilot grants read/write when
  * `allowDevToolAccess` is on. Only existing directories (or directories we
  * create when `prepare` is true) are included, because MXC bind mounts require
@@ -511,6 +554,12 @@ export function resolveEffectivePolicy({ sandbox, cwd, env = process.env, platfo
   } else {
     notes.push("allowDevToolAccess is off: tool directories and caches must be granted explicitly")
   }
+
+  // OpenCode runtime paths (logs, personal skills, temp/session files).
+  const openCodePaths = discoverOpenCodePaths(env, platform)
+  for (const p of openCodePaths.readonlyPaths) addPath(readonlyPaths, p)
+  for (const p of openCodePaths.readwritePaths) addPath(readwritePaths, p)
+  sections.openCode = openCodePaths
 
   // User policy paths (relative paths and denied globs resolve from the workspace root).
   const userGrantsRw = resolveAllowList(userRw, { cwd: resolvedWorkspace, env, platform, notes, label: "readwritePaths" })

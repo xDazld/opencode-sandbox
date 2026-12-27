@@ -268,6 +268,67 @@ test("end-to-end: local filtering proxy enforces host allow/block rules", { skip
   assert.doesNotMatch(deniedResult.stdout, /LOCAL-TARGET/)
 })
 
+test("end-to-end: OpenCode runtime paths are granted read-only/rw without exposing secrets", { skip }, async (t) => {
+  const ws = setupWorkspace(t)
+  const dataHome = path.join(ws.home, ".local", "share")
+  const configHome = path.join(ws.home, ".config")
+  for (const dir of [
+    path.join(dataHome, "opencode", "log"),
+    path.join(dataHome, "opencode", "tool-output"),
+    path.join(dataHome, "opencode", "shell"),
+    path.join(configHome, "opencode", "skills", "demo"),
+    path.join(ws.tmp, "opencode"),
+  ]) {
+    fs.mkdirSync(dir, { recursive: true })
+  }
+  fs.writeFileSync(path.join(dataHome, "opencode", "log", "opencode.log"), "LOG-MARKER\n")
+  fs.writeFileSync(path.join(dataHome, "opencode", "tool-output", "out.txt"), "TOOL-MARKER\n")
+  fs.writeFileSync(path.join(dataHome, "opencode", "shell", "sh.out"), "SHELL-MARKER\n")
+  fs.writeFileSync(path.join(configHome, "opencode", "skills", "demo", "SKILL.md"), "SKILL-MARKER\n")
+  fs.writeFileSync(path.join(dataHome, "opencode", "auth.json"), "AUTH-SECRET\n")
+  fs.writeFileSync(path.join(dataHome, "opencode", "opencode.db"), "DB-SECRET\n")
+
+  const command = [
+    'cat "$XDG_DATA_HOME/opencode/log/opencode.log"; echo "log=$?"',
+    'cat "$XDG_DATA_HOME/opencode/tool-output/out.txt"; echo "tool=$?"',
+    'cat "$XDG_DATA_HOME/opencode/shell/sh.out"; echo "shell=$?"',
+    'cat "$XDG_CONFIG_HOME/opencode/skills/demo/SKILL.md"; echo "skill=$?"',
+    'echo changed >> "$XDG_DATA_HOME/opencode/log/opencode.log" 2>&1; echo "logwrite=$?"',
+    'cat "$XDG_DATA_HOME/opencode/auth.json" 2>&1; echo "auth=$?"',
+    'cat "$XDG_DATA_HOME/opencode/opencode.db" 2>&1; echo "db=$?"',
+    'echo session-ok > "$TMPDIR/opencode/session.txt"; echo "sessionwrite=$?"',
+    'cat "$TMPDIR/opencode/session.txt"',
+  ].join("; ")
+
+  const result = await runSandboxed({
+    directory: ws.work,
+    sandbox: baseSandbox,
+    command,
+    extraEnv: {
+      HOME: ws.home,
+      XDG_DATA_HOME: dataHome,
+      XDG_CONFIG_HOME: configHome,
+      TMPDIR: ws.tmp,
+    },
+  })
+  assert.equal(result.code, 0, result.stderr + result.stdout)
+  assert.match(result.stdout, /LOG-MARKER/)
+  assert.match(result.stdout, /log=0/)
+  assert.match(result.stdout, /TOOL-MARKER/)
+  assert.match(result.stdout, /tool=0/)
+  assert.match(result.stdout, /SHELL-MARKER/)
+  assert.match(result.stdout, /shell=0/)
+  assert.match(result.stdout, /SKILL-MARKER/)
+  assert.match(result.stdout, /skill=0/)
+  assert.doesNotMatch(result.stdout, /logwrite=0/)
+  assert.doesNotMatch(result.stdout, /AUTH-SECRET/)
+  assert.doesNotMatch(result.stdout, /DB-SECRET/)
+  assert.match(result.stdout, /auth=1/)
+  assert.match(result.stdout, /db=1/)
+  assert.match(result.stdout, /sessionwrite=0/)
+  assert.match(result.stdout, /session-ok/)
+})
+
 test("end-to-end: exec mode (MCP) streams stdin/stdout inside the sandbox", { skip }, async (t) => {
   const ws = setupWorkspace(t)
   const { sandbox } = loadSandboxConfig({

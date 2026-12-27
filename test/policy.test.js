@@ -6,6 +6,7 @@ import test from "node:test"
 import { loadSandboxConfig } from "../src/config.js"
 import {
   MXC_POLICY_VERSION,
+  discoverOpenCodePaths,
   findGitRepo,
   formatPolicyReport,
   resolveEffectivePolicy,
@@ -133,6 +134,44 @@ test("resolveEffectivePolicy mirrors Copilot's default filesystem grants", { ski
   assert.match(report, /allowOutbound: true/)
   assert.match(report, /Project-level config: restrictive only \(cannot disable or loosen device settings\)/)
   assert.equal("enforce" in policy, false)
+})
+
+test("discoverOpenCodePaths grants logs, personal skills and session temp dir but not secrets", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-sandbox-ocpaths-"))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const home = path.join(root, "home")
+  const data = path.join(home, ".local", "share")
+  const config = path.join(home, ".config")
+  const temp = path.join(root, "tmp")
+  const dirs = [
+    path.join(data, "opencode", "log"),
+    path.join(data, "opencode", "tool-output"),
+    path.join(data, "opencode", "shell"),
+    path.join(config, "opencode", "skill"),
+    path.join(config, "opencode", "skills"),
+    path.join(home, ".claude", "skills"),
+    path.join(home, ".agents", "skills"),
+    path.join(temp, "opencode"),
+  ]
+  for (const dir of dirs) fs.mkdirSync(dir, { recursive: true })
+  fs.writeFileSync(path.join(data, "opencode", "auth.json"), "{}")
+  fs.writeFileSync(path.join(data, "opencode", "opencode.db"), "")
+  fs.writeFileSync(path.join(config, "opencode", "opencode.json"), "{}")
+
+  const env = { ...process.env, HOME: home, XDG_DATA_HOME: data, XDG_CONFIG_HOME: config, TMPDIR: temp }
+  const result = discoverOpenCodePaths(env, "linux")
+  assert.deepEqual(result.readonlyPaths, [
+    path.join(data, "opencode", "log"),
+    path.join(data, "opencode", "tool-output"),
+    path.join(data, "opencode", "shell"),
+    path.join(config, "opencode", "skill"),
+    path.join(config, "opencode", "skills"),
+    path.join(home, ".claude", "skills"),
+    path.join(home, ".agents", "skills"),
+  ])
+  assert.deepEqual(result.readwritePaths, [path.join(temp, "opencode")])
+  assert.ok(!result.readonlyPaths.includes(path.join(data, "opencode")))
+  assert.ok(!result.readwritePaths.includes(path.join(data, "opencode")))
 })
 
 test("repository root is read/write when it is the working directory", { skip: !linux }, (t) => {
