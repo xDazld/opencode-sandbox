@@ -380,6 +380,7 @@ export function enforceToolPaths(
       if (!result.allowed) {
         throw new Error(
           `opencode-sandbox: ${tool} pattern "${String((input as Record<string, unknown>).pattern)}" is blocked by the sandbox policy: ${result.reason}. ` +
+            "The pattern escapes the granted paths. " +
             blockedCommandReminder(),
         )
       }

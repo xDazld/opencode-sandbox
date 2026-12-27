@@ -35,10 +35,14 @@ function makeFakeContext(directory: string, options?: any) {
   const toolTransforms: Array<(editor: any) => void> = []
   const mcpServers = new Map<string, any>()
   const registeredTools = new Map<string, any>()
+  const references: Array<any> = []
 
   const ctx: any = {
     location: { directory },
     options,
+    reference: {
+      list: async () => ({ location: { directory }, data: [...references] }),
+    },
     session: {
       hook: async (name: string, callback: any) => {
         sessionHooks[name] = callback
@@ -86,7 +90,7 @@ function makeFakeContext(directory: string, options?: any) {
     remove() {},
     namespace() {},
   }
-  return { ctx, shellHooks, toolHooks, sessionHooks, mcpTransforms, toolTransforms, mcpServers, mcpEditor, toolEditor, registeredTools, hooks }
+  return { ctx, shellHooks, toolHooks, sessionHooks, mcpTransforms, toolTransforms, mcpServers, mcpEditor, toolEditor, registeredTools, references, hooks }
 }
 
 function tempDir(): string {
@@ -198,6 +202,37 @@ test("shell hook does not wrap twice when another plugin copy already wrapped th
   const before = { ...event, env: { ...event.env } }
   await fake.shellHooks["create.before"](event)
   assert.deepEqual(event, before)
+})
+
+test("device-level OpenCode references are granted read-only; project-only ones are excluded", async () => {
+  const root = tempDir()
+  const work = path.join(root, "work")
+  const deviceDocs = path.join(root, "device-docs")
+  const projectDocs = path.join(root, "project-docs")
+  for (const dir of [work, deviceDocs, projectDocs]) fs.mkdirSync(dir, { recursive: true })
+  const deviceConfig = path.join(root, "device-opencode.json")
+  fs.writeFileSync(deviceConfig, JSON.stringify({ references: { docs: { path: deviceDocs } } }))
+  setEnv({ OPENCODE_CONFIG: deviceConfig })
+
+  const fake = makeFakeContext(work, { sandbox: { enabled: true, allowTempStorage: false } })
+  fake.references.push(
+    { name: "docs", path: deviceDocs, source: { type: "local", path: deviceDocs } },
+    { name: "project-secret", path: projectDocs, source: { type: "local", path: projectDocs } },
+  )
+  await plugin.setup(fake.ctx)
+  const event = {
+    command: "echo hi",
+    cwd: work,
+    timeout: 5000,
+    shell: "/bin/bash",
+    env: { ...process.env },
+  }
+  await fake.shellHooks["create.before"](event)
+  const policy = JSON.parse(Buffer.from(String(event.env.OPENCODE_SANDBOX_POLICY), "base64").toString("utf8"))
+  assert.ok(policy.filesystem.readonlyPaths.includes(deviceDocs))
+  assert.ok(!policy.filesystem.readwritePaths.includes(deviceDocs))
+  assert.ok(!policy.filesystem.readonlyPaths.includes(projectDocs))
+  assert.deepEqual(policy.sections.references.readonlyPaths, [deviceDocs])
 })
 
 test("allowBypass marker only bypasses when device config enables allowBypass", async () => {

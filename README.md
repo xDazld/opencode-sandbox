@@ -196,6 +196,19 @@ OpenCode runtime paths (the OpenCode equivalents of Copilot’s own automatic gr
 - **Deliberately not granted:** `auth.json`, `opencode.db`, `service.json`, the OpenCode plugin cache, and the rest of the OpenCode data/config directories. Only the specific non-secret runtime paths above are exposed, so the sandbox cannot read OpenCode credentials or session history directly.
 - These grants are applied automatically, independent of `allowTempStorage` (the temp/session files directory is treated like Copilot’s separate session files directory).
 
+OpenCode References (`opencode.json(c)` → `references`):
+- References that are backed by a **trusted device/global** definition are granted **read-only** to sandboxed shell commands and built-in file tools.
+- Trusted sources are:
+  - system config: `/etc/opencode/opencode.json(c)` (macOS: `/Library/Application Support/opencode/opencode.json(c)`, Windows: `%ProgramData%\opencode\opencode.json(c)`),
+  - global user config: `$XDG_CONFIG_HOME/opencode/opencode.json(c)` / `~/.config/opencode/opencode.json(c)`,
+  - `$OPENCODE_CONFIG_DIR/opencode.json(c)`,
+  - `$OPENCODE_CONFIG` file,
+  - inline `$OPENCODE_CONFIG_CONTENT`.
+- Project-only references (defined only in `<project>/opencode.json(c)` or `<project>/.opencode/opencode.json(c)`), or references that override a trusted alias with a different path, repository, or branch, are **not** granted. This preserves the rule that project-level configuration can only tighten the sandbox.
+- Local references must resolve to the same canonical path as the trusted definition; Git references must match the normalized repository and branch.
+- References are read-only; OpenCode’s own `external_directory` permission still applies in addition to the sandbox policy.
+- The resolved paths appear under `read-only` in the `sandbox_policy` report; `sections.references.readonlyPaths` in the JSON policy contains the reference grants.
+
 ### Per-command bypass
 
 Copilot's bypass is an interactive approval prompt. OpenCode's shell hook has no session or permission context, so this plugin's bypass is an explicit opt-in marker:
@@ -324,6 +337,7 @@ Network:
 | Host Git config isolation + host author identity restoration when `auth.git` is on | ✅ `GIT_CONFIG_GLOBAL` + `GIT_CONFIG_*` env entries, no extra dependencies |
 | Temp directory grant / opt-out | ✅ |
 | OpenCode-specific runtime paths (logs, personal skills, session files) | ✅ logs/tool-output/shell and personal skill dirs read-only; `$TMPDIR/opencode` read/write; `auth.json`/`opencode.db`/plugin cache not granted |
+| OpenCode References | ✅ device/global references read-only; project-only references and project overrides of trusted references excluded |
 | Dev-tool PATH/toolchain discovery | ✅ (MXC helper + Copilot env var list) |
 | Shared build cache grants | ✅ common caches |
 | User read-write / read-only / denied paths | ✅ |
@@ -411,8 +425,8 @@ bun run typecheck
 ```
 
 The test suite includes:
-- Unit tests for config merging/validation, path expansion, policy assembly, OpenCode runtime-path discovery, path enforcement, host-rule evaluation, the local filtering proxy (including host rules, upstream CONNECT chaining, upstream credentials, and CA bundle validation), Git config isolation/identity restoration, and model-facing sandbox reminders.
-- Real end-to-end tests that invoke the OpenCode plugin hook and then run commands through the MXC launcher on the host (when MXC is supported), covering filesystem denial, missing denied paths, OpenCode runtime path read/write/secrets exclusion, network denial, host allow/block rules through the proxy, restored Git identity, exec/MCP mode, and timeout reporting.
+- Unit tests for config merging/validation, path expansion, policy assembly, OpenCode runtime-path discovery, trusted reference filtering, path enforcement, host-rule evaluation, the local filtering proxy (including host rules, upstream CONNECT chaining, upstream credentials, and CA bundle validation), Git config isolation/identity restoration, and model-facing sandbox reminders.
+- Real end-to-end tests that invoke the OpenCode plugin hook and then run commands through the MXC launcher on the host (when MXC is supported), covering filesystem denial, missing denied paths, OpenCode runtime path read/write/secrets exclusion, device-level reference read-only access with project-only exclusion, network denial, host allow/block rules through the proxy, restored Git identity, exec/MCP mode, and timeout reporting.
 
 Manual CLI sanity checks:
 

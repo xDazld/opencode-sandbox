@@ -20,6 +20,7 @@ import {
   resolveEffectivePolicy,
 } from "./policy.ts"
 import { enforceToolPaths } from "./path-policy.ts"
+import { collectTrustedReferencePaths, readTrustedGlobalReferences } from "./references.ts"
 import { evaluateDestination } from "./proxy.ts"
 import {
   SANDBOX_SYSTEM_MARKER,
@@ -205,15 +206,33 @@ export default Plugin.define({
     const readConfig = (directory: string = ctx.location.directory) =>
       loadSandboxConfig({ options: ctx.options, directory, env: process.env })
 
-    const policyFor = (
+    const referencePathsByDirectory = new Map<string, string[]>()
+    const refreshReferencePaths = async (directory: string): Promise<string[]> => {
+      try {
+        const result = await ctx.reference.list({ location: { directory } })
+        const paths = collectTrustedReferencePaths({
+          references: result.data ?? [],
+          definitions: readTrustedGlobalReferences({ env: process.env }),
+        })
+        referencePathsByDirectory.set(directory, paths)
+        return paths
+      } catch {
+        referencePathsByDirectory.set(directory, [])
+        return []
+      }
+    }
+    await refreshReferencePaths(ctx.location.directory)
+
+    const policyFor = async (
       cwd: string,
       env: NodeJS.ProcessEnv,
       { prepare = false, directory = ctx.location.directory }: { prepare?: boolean; directory?: string } = {},
-    ): { sandbox: SandboxConfig; sources: string[]; policy: EffectivePolicy | undefined } => {
+    ): Promise<{ sandbox: SandboxConfig; sources: string[]; policy: EffectivePolicy | undefined }> => {
       const { sandbox, sources, ignored } = readConfig(directory)
       if (!sandbox.enabled) return { sandbox, sources, policy: undefined }
       const workspace = canonicalPath(directory)
       const resolvedCwd = canonicalPath(cwd || workspace)
+      const referencePaths = await refreshReferencePaths(directory)
       const policy = resolveEffectivePolicy({
         sandbox,
         cwd: resolvedCwd,
@@ -221,6 +240,7 @@ export default Plugin.define({
         env,
         platform: process.platform,
         prepare,
+        referencePaths,
       })
       if (Array.isArray(ignored) && ignored.length > 0) {
         policy.notes = [
@@ -271,7 +291,7 @@ export default Plugin.define({
       // configured copy of this plugin): the first hook wins.
       if (event.shell === RUNNER_PATH || (event as any)[WRAPPED_EVENT] === true) return
       const requestedCwd = event.cwd || ctx.location.directory
-      const { policy, sandbox } = policyFor(requestedCwd, event.env ?? process.env, { prepare: true })
+      const { policy, sandbox } = await policyFor(requestedCwd, event.env ?? process.env, { prepare: true })
       if (!sandbox.enabled || !policy) return
 
       assertSupported(sandbox, policy)
@@ -324,7 +344,7 @@ export default Plugin.define({
     // ------------------------------------------------------------------
     const toolHookRegistration = await ctx.tool.hook("execute.before", async (event) => {
       if (event.tool === "shell") return
-      const { policy, sandbox } = policyFor(ctx.location.directory, process.env, { prepare: false })
+      const { policy, sandbox } = await policyFor(ctx.location.directory, process.env, { prepare: false })
       if (!sandbox.enabled || !policy) return
       enforceToolPaths(policy, event.tool, event.input, {
         cwd: ctx.location.directory,
@@ -342,7 +362,7 @@ export default Plugin.define({
     try {
       contextRegistration = await ctx.session.hook("context", async (event) => {
         try {
-          const { sandbox, policy } = policyFor(ctx.location.directory, process.env, { prepare: false })
+          const { sandbox, policy } = await policyFor(ctx.location.directory, process.env, { prepare: false })
           if (!sandbox.enabled || !policy) return
           if (!Array.isArray(event.system)) return
           if (
@@ -413,6 +433,7 @@ export default Plugin.define({
               env: process.env,
               platform: process.platform,
               prepare: true,
+              referencePaths: referencePathsByDirectory.get(workspace) ?? [],
             })
             excludedBunRoots = [workspace, ...(basePolicy.filesystem.readwritePaths ?? [])]
           } catch {
@@ -443,6 +464,7 @@ export default Plugin.define({
                 env: process.env,
                 platform: process.platform,
                 prepare: true,
+                referencePaths: referencePathsByDirectory.get(workspace) ?? [],
               })
               if (
                 safeCwd === workspace &&
@@ -457,6 +479,7 @@ export default Plugin.define({
                   env: process.env,
                   platform: process.platform,
                   prepare: true,
+                  referencePaths: referencePathsByDirectory.get(workspace) ?? [],
                 })
               }
               policy = provisional
@@ -528,6 +551,7 @@ export default Plugin.define({
                   "Sandbox is disabled. Set sandbox.enabled=true in .opencode/sandbox.json, ~/.config/opencode/sandbox.json, or the plugin options.",
               }
             }
+            const referencePaths = await refreshReferencePaths(ctx.location.directory)
             const policy = resolveEffectivePolicy({
               sandbox,
               cwd: ctx.location.directory,
@@ -535,6 +559,7 @@ export default Plugin.define({
               env: process.env,
               platform: process.platform,
               prepare: false,
+              referencePaths,
             })
             if (Array.isArray(ignored) && ignored.length > 0) {
               policy.notes = [

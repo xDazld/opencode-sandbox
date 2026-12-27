@@ -586,6 +586,7 @@ export function resolveEffectivePolicy({
   platform = process.platform,
   workspace,
   prepare = false,
+  referencePaths = [],
 }: {
   sandbox: SandboxConfig
   cwd: string
@@ -593,6 +594,7 @@ export function resolveEffectivePolicy({
   platform?: NodeJS.Platform
   workspace?: string
   prepare?: boolean
+  referencePaths?: string[]
 }): EffectivePolicy {
   const pkey = platformKey(platform)
   const resolvedCwd = canonicalPath(cwd || process.cwd())
@@ -711,6 +713,18 @@ export function resolveEffectivePolicy({
   for (const p of openCodePaths.readonlyPaths) addPath(readonlyPaths, p)
   for (const p of openCodePaths.readwritePaths) addPath(readwritePaths, p)
   sections.openCode = openCodePaths
+
+  // Trusted device/global OpenCode references are read-only reference material.
+  // Project-only references are filtered out before reaching this function.
+  const referenceGrants: string[] = []
+  for (const referencePath of referencePaths ?? []) {
+    if (typeof referencePath !== "string" || referencePath.length === 0) continue
+    const resolved = canonicalPath(referencePath)
+    if (!statIsDirectory(resolved) && !statIsFile(resolved)) continue
+    addPath(readonlyPaths, resolved)
+    addPath(referenceGrants, resolved)
+  }
+  sections.references = { readonlyPaths: dedupePaths(referenceGrants, platform) }
 
   // User policy paths (relative paths and denied globs resolve from the workspace root).
   const userGrantsRw = resolveAllowList(userRw, { cwd: resolvedWorkspace, env, platform, notes, label: "readwritePaths" })

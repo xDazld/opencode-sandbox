@@ -45,11 +45,18 @@ const skipNetworkHosts = process.platform !== "linux" ? "proxy/host-rule tests c
 const testMxc = skip ? test.skip : test
 const testNetwork = skipNetworkHosts ? test.skip : test
 
-function makeFakeContext(directory: string, options?: any): { ctx: any; shellHooks: Record<string, (event: any) => any> } {
+function makeFakeContext(
+  directory: string,
+  options?: any,
+  references: any[] = [],
+): { ctx: any; shellHooks: Record<string, (event: any) => any> } {
   const shellHooks: Record<string, (event: any) => any> = {}
   const ctx: any = {
     location: { directory },
     options,
+    reference: {
+      list: async () => ({ location: { directory }, data: [...references] }),
+    },
     session: {
       hook: async () => ({ dispose() {} }),
     },
@@ -113,14 +120,16 @@ async function runSandboxed({
   command,
   extraEnv = {},
   timeout = 0,
+  references = [],
 }: {
   directory: string
   sandbox: any
   command: string
   extraEnv?: Record<string, string>
   timeout?: number
+  references?: any[]
 }) {
-  const fake = makeFakeContext(directory, { sandbox })
+  const fake = makeFakeContext(directory, { sandbox }, references)
   await plugin.setup(fake.ctx)
   const event = {
     command,
@@ -367,6 +376,53 @@ testMxc("end-to-end: OpenCode runtime paths are granted read-only/rw without exp
   assert.match(result.stdout, /db=1/)
   assert.match(result.stdout, /sessionwrite=0/)
   assert.match(result.stdout, /session-ok/)
+})
+
+testMxc("end-to-end: device-level OpenCode references are readable and read-only", async () => {
+  const ws = setupWorkspace()
+  const deviceRef = path.join(ws.root, "device-ref")
+  const projectRef = path.join(ws.root, "project-ref")
+  fs.mkdirSync(deviceRef, { recursive: true })
+  fs.mkdirSync(projectRef, { recursive: true })
+  fs.writeFileSync(path.join(deviceRef, "readme.txt"), "DEVICE-REF-OK\n")
+  fs.writeFileSync(path.join(projectRef, "secret.txt"), "PROJECT-REF-SECRET\n")
+
+  const deviceOpenCodeConfig = path.join(ws.root, "device-opencode.json")
+  fs.writeFileSync(deviceOpenCodeConfig, JSON.stringify({ references: { docs: { path: deviceRef } } }))
+  const previousOpenCodeConfig = process.env.OPENCODE_CONFIG
+  process.env.OPENCODE_CONFIG = deviceOpenCodeConfig
+  cleanups.push(() => {
+    if (previousOpenCodeConfig === undefined) delete process.env.OPENCODE_CONFIG
+    else process.env.OPENCODE_CONFIG = previousOpenCodeConfig
+  })
+
+  const references = [
+    { name: "docs", path: deviceRef, source: { type: "local", path: deviceRef } },
+    { name: "project-only", path: projectRef, source: { type: "local", path: projectRef } },
+  ]
+  const sandbox = {
+    ...baseSandbox,
+    userPolicy: { network: { allowOutbound: false, allowLocalNetwork: false } },
+  }
+  const command = [
+    `cat ${JSON.stringify(path.join(deviceRef, "readme.txt"))}; echo "device_read=$?"`,
+    `cat ${JSON.stringify(path.join(projectRef, "secret.txt"))} 2>&1; echo "project_read=$?"`,
+    `touch ${JSON.stringify(path.join(deviceRef, "new.txt"))} 2>&1; echo "device_write=$?"`,
+  ].join("; ")
+
+  const result = await runSandboxed({
+    directory: ws.work,
+    sandbox,
+    command,
+    extraEnv: { HOME: ws.home, TMPDIR: ws.tmp },
+    references,
+  })
+  assert.equal(result.code, 0, result.stderr + result.stdout)
+  assert.match(result.stdout, /DEVICE-REF-OK/)
+  assert.match(result.stdout, /device_read=0/)
+  assert.doesNotMatch(result.stdout, /PROJECT-REF-SECRET/)
+  assert.match(result.stdout, /project_read=1/)
+  assert.match(result.stdout, /device_write=1/)
 })
 
 testMxc("end-to-end: exec mode (MCP) streams stdin/stdout inside the sandbox", async () => {
