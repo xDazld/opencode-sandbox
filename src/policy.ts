@@ -617,6 +617,7 @@ export function resolveEffectivePolicy({
   // input), so only grant it when it is the workspace or inside it. Never let
   // a workdir outside the workspace, or a repository `.git` pointer, widen
   // the sandbox.
+  let repository: { repoRoot: string; gitDir: string } | undefined
   if (sandbox.addCurrentWorkingDirectory) {
     if (!existingPath(resolvedCwd)) {
       notes.push(`working directory does not exist: ${resolvedCwd}`)
@@ -632,6 +633,7 @@ export function resolveEffectivePolicy({
       if (!safeRepo) {
         notes.push(`git metadata for "${repo.repoRoot}" was not granted because it points outside the workspace`)
       } else {
+        repository = safeRepo
         const { repoRoot, gitDir } = safeRepo
         const gitGrants: { readonlyPaths: string[]; readwritePaths: string[] } = { readonlyPaths: [], readwritePaths: [] }
         // Only the repository above the working directory is read-only. When
@@ -684,6 +686,34 @@ export function resolveEffectivePolicy({
       }
     }
   }
+
+  // OpenCode configuration is read-only in the sandbox: the OpenCode
+  // equivalents of Copilot's protected repository settings files.
+  const configRoots = dedupePaths(
+    [resolvedWorkspace, resolvedCwd, ...(repository ? [repository.repoRoot] : [])],
+    platform,
+  )
+  const protectedConfigPaths: string[] = []
+  for (const root of configRoots) {
+    for (const rel of [
+      ".opencode",
+      ".opencode/opencode.json",
+      ".opencode/opencode.jsonc",
+      ".opencode/sandbox.json",
+      ".opencode/plugins",
+      "opencode.json",
+      "opencode.jsonc",
+      "sandbox.json",
+    ]) {
+      const candidate = path.join(root, rel)
+      if (!existingPath(candidate)) continue
+      const real = canonicalPath(candidate)
+      if (!isPathWithin(real, root, platform)) continue
+      addPath(readonlyPaths, real)
+      addPath(protectedConfigPaths, real)
+    }
+  }
+  sections.openCodeConfig = { readonlyPaths: dedupePaths(protectedConfigPaths, platform) }
 
   // Temporary storage.
   if (sandbox.allowTempStorage) {

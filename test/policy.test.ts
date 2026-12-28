@@ -183,6 +183,38 @@ test("discoverOpenCodePaths grants logs, personal skills and session temp dir bu
   assert.ok(!result.readwritePaths.includes(path.join(data, "opencode")))
 })
 
+testLinux("OpenCode configuration files and .opencode directories are read-only in the policy", () => {
+  const ws = setupWorkspace()
+  const openCodeDir = path.join(ws.repo, ".opencode")
+  fs.mkdirSync(openCodeDir, { recursive: true })
+  const configFile = path.join(openCodeDir, "opencode.json")
+  const sandboxFile = path.join(openCodeDir, "sandbox.json")
+  const rootConfig = path.join(ws.repo, "opencode.json")
+  const rootSandbox = path.join(ws.repo, "sandbox.json")
+  for (const file of [configFile, sandboxFile, rootConfig, rootSandbox]) {
+    fs.writeFileSync(file, "{}")
+  }
+  const env = { ...process.env, HOME: ws.home, XDG_CONFIG_HOME: path.join(ws.home, ".config") }
+  writeDeviceSandbox(ws, { enabled: true, allowDevToolAccess: false, allowTempStorage: false })
+  const { sandbox } = loadSandboxConfig({ directory: ws.cwd, env })
+  const policy = resolveEffectivePolicy({
+    sandbox,
+    cwd: ws.cwd,
+    workspace: ws.repo,
+    env,
+    platform: "linux",
+    prepare: false,
+  })
+  for (const protectedPath of [openCodeDir, configFile, sandboxFile, rootConfig, rootSandbox]) {
+    assert.ok(policy.filesystem.readonlyPaths.includes(protectedPath), protectedPath)
+    assert.ok(!policy.filesystem.readwritePaths.includes(protectedPath), protectedPath)
+  }
+  const section = policy.sections.openCodeConfig as { readonlyPaths: string[] }
+  for (const protectedPath of [openCodeDir, configFile, sandboxFile, rootConfig, rootSandbox]) {
+    assert.ok(section.readonlyPaths.includes(protectedPath), protectedPath)
+  }
+})
+
 testLinux("repository root is read/write when it is the working directory", () => {
   const ws = setupWorkspace()
   const env = { ...process.env, HOME: ws.home, XDG_CONFIG_HOME: path.join(ws.home, ".config") }

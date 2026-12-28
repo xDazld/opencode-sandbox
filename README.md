@@ -204,6 +204,7 @@ When `addCurrentWorkingDirectory` is on:
 - The command's working directory is read/write.
 - Inside a git repository: the repository root is read-only, `.git` is read/write, while `.git/config`, `.git/hooks`, `.git/worktrees`, the configured `core.hooksPath` directory, and `.github/copilot/settings*.json` / `.claude/settings*.json` at the repo root are read-only.
 - Linked worktrees (`.git` file with `gitdir: ...`) are resolved.
+- OpenCode configuration is read-only in the sandbox, the OpenCode equivalent of Copilot protecting its own repository settings files: existing `.opencode` directories, `.opencode/opencode.json(c)`, `.opencode/sandbox.json`, `.opencode/plugins`, `opencode.json(c)` and `sandbox.json` under the workspace/repository root are locked read-only. Sandboxed commands can read them but cannot modify them or create new files such as `.opencode/plugins/<name>.ts`.
 
 When `allowTempStorage` is on:
 - `$TMPDIR` or `/tmp` is read/write.
@@ -363,6 +364,7 @@ Network:
 | Working directory read/write | ✅ |
 | Git repo read-only root + read/write `.git` | ✅ |
 | Git config/hooks/settings lock | ✅ (including `core.hooksPath`) |
+| OpenCode config read-only in sandbox | ✅ `.opencode` dirs and `opencode.json(c)` / `sandbox.json` locked read-only alongside the Copilot/Claude settings files |
 | Host Git config isolation + host author identity restoration when `auth.git` is on | ✅ `GIT_CONFIG_GLOBAL` + `GIT_CONFIG_*` env entries, no extra dependencies |
 | Temp directory grant / opt-out | ✅ |
 | OpenCode-specific runtime paths (logs, personal skills, session files) | ✅ logs/tool-output/shell and personal skill dirs read-only; `$TMPDIR/opencode` read/write; `auth.json`/`opencode.db`/plugin cache not granted |
@@ -456,7 +458,7 @@ bun run typecheck
 
 The test suite includes:
 - Unit tests for config merging/validation, path expansion, policy assembly, OpenCode runtime-path discovery, trusted reference filtering, path enforcement, host-rule evaluation, the local filtering proxy (including host rules, upstream CONNECT chaining, upstream credentials, and CA bundle validation), Git config isolation/identity restoration, and model-facing sandbox reminders.
-- Real end-to-end tests that invoke the OpenCode plugin hook and then run commands through the MXC launcher on the host (when MXC is supported), covering filesystem denial, missing denied paths, OpenCode runtime path read/write/secrets exclusion, device-level reference read-only access with project-only exclusion, session-shared sandbox behavior across multiple shell calls, network denial, host allow/block rules through the proxy, restored Git identity, exec/MCP mode, and timeout reporting.
+- Real end-to-end tests that invoke the OpenCode plugin hook and then run commands through the MXC launcher on the host (when MXC is supported), covering filesystem denial, missing denied paths, OpenCode runtime path read/write/secrets exclusion, OpenCode configuration read-only protection, device-level reference read-only access with project-only exclusion, session-shared sandbox behavior across multiple shell calls, network denial, host allow/block rules through the proxy, restored Git identity, exec/MCP mode, and timeout reporting.
 
 Manual CLI sanity checks:
 

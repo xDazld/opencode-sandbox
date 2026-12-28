@@ -497,6 +497,48 @@ testMxc("end-to-end: shell tool calls in the same session share one sandbox", as
   }
 })
 
+testMxc("end-to-end: OpenCode configuration files are read-only inside the sandbox", async () => {
+  const ws = setupWorkspace()
+  const openCodeDir = path.join(ws.work, ".opencode")
+  fs.mkdirSync(openCodeDir, { recursive: true })
+  const opencodeJson = path.join(openCodeDir, "opencode.json")
+  const rootConfig = path.join(ws.work, "opencode.json")
+  const rootSandbox = path.join(ws.work, "sandbox.json")
+  fs.writeFileSync(opencodeJson, '{"plugin":[]}\n')
+  fs.writeFileSync(rootConfig, '{"model":"test"}\n')
+  fs.writeFileSync(rootSandbox, '{"sandbox":{"enabled":true}}\n')
+
+  const sandbox = {
+    ...baseSandbox,
+    userPolicy: { network: { allowOutbound: false, allowLocalNetwork: false } },
+  }
+  const command = [
+    'cat .opencode/opencode.json; echo "read=$?"',
+    'echo changed >> .opencode/opencode.json 2>&1; echo "write_opencode=$?"',
+    'echo changed >> opencode.json 2>&1; echo "write_root=$?"',
+    'echo changed >> sandbox.json 2>&1; echo "write_sandbox=$?"',
+    'mkdir -p .opencode/plugins 2>&1; echo "mkdir_plugins=$?"',
+  ].join("; ")
+
+  const result = await runSandboxed({
+    directory: ws.work,
+    sandbox,
+    command,
+    extraEnv: { HOME: ws.home, TMPDIR: ws.tmp },
+  })
+  assert.equal(result.code, 0, result.stderr + result.stdout)
+  assert.match(result.stdout, /\{"plugin":\[\]\}/)
+  assert.match(result.stdout, /read=0/)
+  assert.doesNotMatch(result.stdout, /write_opencode=0/)
+  assert.doesNotMatch(result.stdout, /write_root=0/)
+  assert.doesNotMatch(result.stdout, /write_sandbox=0/)
+  assert.doesNotMatch(result.stdout, /mkdir_plugins=0/)
+  assert.equal(fs.readFileSync(opencodeJson, "utf8"), '{"plugin":[]}\n')
+  assert.equal(fs.readFileSync(rootConfig, "utf8"), '{"model":"test"}\n')
+  assert.equal(fs.readFileSync(rootSandbox, "utf8"), '{"sandbox":{"enabled":true}}\n')
+  assert.equal(fs.existsSync(path.join(openCodeDir, "plugins")), false)
+})
+
 testMxc("end-to-end: exec mode (MCP) streams stdin/stdout inside the sandbox", async () => {
   const ws = setupWorkspace()
   const { sandbox } = loadSandboxConfig({
