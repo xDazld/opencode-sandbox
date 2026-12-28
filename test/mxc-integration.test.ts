@@ -49,8 +49,13 @@ function makeFakeContext(
   directory: string,
   options?: any,
   references: any[] = [],
-): { ctx: any; shellHooks: Record<string, (event: any) => any> } {
+): {
+  ctx: any
+  shellHooks: Record<string, (event: any) => any>
+  toolHooks: Record<string, (event: any) => any>
+} {
   const shellHooks: Record<string, (event: any) => any> = {}
+  const toolHooks: Record<string, (event: any) => any> = {}
   const ctx: any = {
     location: { directory },
     options,
@@ -67,14 +72,17 @@ function makeFakeContext(
       },
     },
     tool: {
-      hook: async () => ({ dispose() {} }),
+      hook: async (name: string, callback: (event: any) => any) => {
+        toolHooks[name] = callback
+        return { dispose() {} }
+      },
       transform: async () => ({ dispose() {} }),
     },
     mcp: {
       transform: async () => ({ dispose() {} }),
     },
   }
-  return { ctx, shellHooks }
+  return { ctx, shellHooks, toolHooks }
 }
 
 interface ProcessResult {
@@ -423,6 +431,70 @@ testMxc("end-to-end: device-level OpenCode references are readable and read-only
   assert.doesNotMatch(result.stdout, /PROJECT-REF-SECRET/)
   assert.match(result.stdout, /project_read=1/)
   assert.match(result.stdout, /device_write=1/)
+})
+
+testMxc("end-to-end: shell tool calls in the same session share one sandbox", async () => {
+  const ws = setupWorkspace()
+  const sandbox = {
+    ...baseSandbox,
+    userPolicy: { network: { allowOutbound: false, allowLocalNetwork: false } },
+  }
+  const fake = makeFakeContext(ws.work, { sandbox })
+  const cleanup = await plugin.setup(fake.ctx)
+
+  const runInSession = async (sessionID: string, command: string) => {
+    await fake.toolHooks["execute.before"]!({
+      tool: "shell",
+      codemode: false,
+      sessionID,
+      agent: "build",
+      messageID: "msg_test",
+      id: "call_test",
+      input: { command },
+    })
+    const eventEnv: Record<string, string | undefined> = {
+      ...process.env,
+      HOME: ws.home,
+      TMPDIR: ws.tmp,
+    }
+    const event = {
+      command,
+      cwd: ws.work,
+      timeout: 0,
+      shell: "/bin/bash",
+      env: eventEnv,
+    }
+    await fake.shellHooks["create.before"]!(event)
+    assert.equal(typeof event.env.OPENCODE_SANDBOX_SESSION_SOCKET, "string")
+    return runProcess(event.shell, ["-c", event.command], {
+      cwd: event.cwd,
+      env: event.env,
+      timeout: 30000,
+    })
+  }
+
+  try {
+    const first = await runInSession(
+      "ses_shared_1",
+      "sleep 300 >/dev/null 2>&1 & echo $! > shared.pid; echo first-ok",
+    )
+    assert.equal(first.code, 0, first.stderr + first.stdout)
+    assert.match(first.stdout, /first-ok/)
+    const pidText = fs.readFileSync(path.join(ws.work, "shared.pid"), "utf8").trim()
+    assert.match(pidText, /^\d+$/)
+
+    const second = await runInSession("ses_shared_1", `ps -p ${pidText} -o args= 2>&1; echo ps=$?`)
+    assert.equal(second.code, 0, second.stderr + second.stdout)
+    assert.match(second.stdout, /sleep 300/)
+    assert.match(second.stdout, /ps=0/)
+
+    // A different session gets a separate sandbox/namespace.
+    const otherSession = await runInSession("ses_other_2", `ps -p ${pidText} -o args= 2>&1; echo ps=$?`)
+    assert.equal(otherSession.code, 0, otherSession.stderr + otherSession.stdout)
+    assert.doesNotMatch(otherSession.stdout, /sleep 300/)
+  } finally {
+    if (cleanup) await cleanup()
+  }
 })
 
 testMxc("end-to-end: exec mode (MCP) streams stdin/stdout inside the sandbox", async () => {

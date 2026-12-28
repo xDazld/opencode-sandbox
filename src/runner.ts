@@ -14,6 +14,7 @@
  */
 
 import fs from "node:fs"
+import net from "node:net"
 import os from "node:os"
 import path from "node:path"
 import { createConfigFromPolicy, getPlatformSupport, spawnSandboxFromConfig } from "@microsoft/mxc-sdk"
@@ -122,6 +123,127 @@ function signalExitCode(signal: NodeJS.Signals | null): number {
   return typeof number === "number" ? 128 + number : 125
 }
 
+async function connectToUnixSocket(socketPath: string, timeoutMs = 5000): Promise<net.Socket> {
+  const deadline = Date.now() + timeoutMs
+  let lastError: Error | undefined
+  while (Date.now() < deadline) {
+    try {
+      return await new Promise<net.Socket>((resolve, reject) => {
+        const socket = net.createConnection(socketPath)
+        const onError = (error: Error) => {
+          socket.destroy()
+          reject(error)
+        }
+        socket.once("error", onError)
+        socket.once("connect", () => {
+          socket.off("error", onError)
+          resolve(socket)
+        })
+      })
+    } catch (error) {
+      lastError = error instanceof Error ? error : new Error(String(error))
+      await new Promise((resolve) => setTimeout(resolve, 25))
+    }
+  }
+  throw lastError ?? new Error(`timed out connecting to session sandbox at ${socketPath}`)
+}
+
+async function runSessionClient({
+  socketPath,
+  argv,
+  cwd,
+  timeoutMs,
+}: {
+  socketPath: string
+  argv: string[]
+  cwd: string
+  timeoutMs: number
+}): Promise<void> {
+  let socket: net.Socket
+  try {
+    socket = await connectToUnixSocket(socketPath)
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    process.stderr.write(`opencode-sandbox: could not connect to session sandbox: ${message}\n`)
+    process.exitCode = 125
+    return
+  }
+
+  await new Promise<void>((resolve) => {
+    let buffer = ""
+    let finished = false
+    const finish = (code: number) => {
+      if (finished) return
+      finished = true
+      try {
+        socket.destroy()
+      } catch {
+        // ignore
+      }
+      process.exitCode = code
+      resolve()
+    }
+
+    socket.setEncoding("utf8")
+    socket.on("data", (chunk: string) => {
+      buffer += chunk
+      while (true) {
+        const newline = buffer.indexOf("\n")
+        if (newline === -1) break
+        const line = buffer.slice(0, newline)
+        buffer = buffer.slice(newline + 1)
+        if (!line) continue
+        let message: any
+        try {
+          message = JSON.parse(line)
+        } catch {
+          continue
+        }
+        if (message?.type === "stdout" && typeof message.data === "string") {
+          process.stdout.write(Buffer.from(message.data, "base64"))
+        } else if (message?.type === "stderr" && typeof message.data === "string") {
+          process.stderr.write(Buffer.from(message.data, "base64"))
+        } else if (message?.type === "error" && typeof message.message === "string") {
+          process.stderr.write(`opencode-sandbox: session supervisor error: ${message.message}\n`)
+        } else if (message?.type === "exit") {
+          finish(typeof message.code === "number" ? message.code : 125)
+        }
+      }
+    })
+    socket.on("error", (error) => {
+      if (finished) return
+      process.stderr.write(`opencode-sandbox: session sandbox connection error: ${error.message}\n`)
+      finish(125)
+    })
+    socket.on("close", () => {
+      if (!finished) {
+        process.stderr.write("opencode-sandbox: session sandbox connection closed before command completed\n")
+        finish(125)
+      }
+    })
+
+    const signals: NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"]
+    for (const signal of signals) {
+      process.on(signal, () => {
+        try {
+          socket.destroy()
+        } catch {
+          // ignore
+        }
+        finish(signalExitCode(signal))
+      })
+    }
+
+    try {
+      socket.write(JSON.stringify({ type: "exec", argv, cwd, timeoutMs }) + "\n")
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      process.stderr.write(`opencode-sandbox: could not send command to session sandbox: ${message}\n`)
+      finish(125)
+    }
+  })
+}
+
 async function main() {
   const encodedPolicy = process.env.OPENCODE_SANDBOX_POLICY
   if (!encodedPolicy) {
@@ -150,7 +272,15 @@ async function main() {
   }
 
   let argv: string[]
-  if (mode === "exec") {
+  if (mode === "session-host") {
+    const supervisorPath = process.env.OPENCODE_SANDBOX_SESSION_SUPERVISOR
+    const socketPath = process.env.OPENCODE_SANDBOX_SESSION_SOCKET
+    const bunExecutable = process.env.OPENCODE_SANDBOX_BUN || "bun"
+    if (!supervisorPath || !socketPath) {
+      fail("session-host mode requires OPENCODE_SANDBOX_SESSION_SUPERVISOR and OPENCODE_SANDBOX_SESSION_SOCKET")
+    }
+    argv = [bunExecutable, supervisorPath, "--socket", socketPath, "--cwd", cwd]
+  } else if (mode === "exec") {
     argv = process.argv.slice(2)
     if (argv.length === 0) fail("no command supplied in exec mode")
   } else {
@@ -163,6 +293,16 @@ async function main() {
     argv = [originalShell, ...shellArgsFor(originalShell, command)]
   }
   const commandLine = buildCommandLine(argv)
+
+  if (mode === "shell" && process.env.OPENCODE_SANDBOX_SESSION_SOCKET) {
+    await runSessionClient({
+      socketPath: process.env.OPENCODE_SANDBOX_SESSION_SOCKET,
+      argv,
+      cwd,
+      timeoutMs: timeout,
+    })
+    return
+  }
 
   const support = getPlatformSupport()
   if (!support.isSupported) {
@@ -239,27 +379,40 @@ async function main() {
     )
 
     const readonlyPaths = [...(policy.filesystem?.readonlyPaths ?? [])]
+    const readwritePaths = [...(policy.filesystem?.readwritePaths ?? [])]
     // The child must be able to read the combined CA bundle even when temp
     // storage is not granted (it may live under /tmp).
     if (ca) readonlyPaths.push(ca.path)
+    if (mode === "session-host") {
+      const sessionRoot = process.env.OPENCODE_SANDBOX_SESSION_ROOT
+      const sessionRunDir = process.env.OPENCODE_SANDBOX_SESSION_RUN_DIR
+      const bunExecutable = process.env.OPENCODE_SANDBOX_BUN
+      if (sessionRoot) readonlyPaths.push(sessionRoot)
+      if (sessionRunDir) readwritePaths.push(sessionRunDir)
+      if (bunExecutable && path.isAbsolute(bunExecutable)) {
+        const bunDir = path.dirname(bunExecutable)
+        if (bunDir !== path.parse(bunDir).root) readonlyPaths.push(bunDir)
+      }
+    }
+    const mxcTimeout = mode === "session-host" ? 0 : timeout
 
     const mxcPolicy: SandboxPolicy = {
       version: policy.version || "0.8.0-alpha",
       filesystem: {
-        readwritePaths: policy.filesystem?.readwritePaths ?? [],
+        readwritePaths,
         readonlyPaths,
         deniedPaths: policy.filesystem?.deniedPaths ?? [],
       },
       network: mxcNetwork,
       ...(runtimeConfig ? { runtimeConfig } : {}),
-      timeoutMs: timeout > 0 ? timeout : 0,
+      timeoutMs: mxcTimeout > 0 ? mxcTimeout : 0,
     }
 
     const config = createConfigFromPolicy(mxcPolicy, containment)
     if (!config.process) config.process = { commandLine: "" }
     config.process.commandLine = commandLine
     config.process.cwd = cwd
-    if (timeout > 0) config.process.timeout = timeout
+    if (mxcTimeout > 0) config.process.timeout = mxcTimeout
 
     debugLog(`launching in sandbox: ${commandLine}`)
     const child = spawnSandboxFromConfig(
@@ -280,6 +433,26 @@ async function main() {
         // ignore
       }
       process.exitCode = code
+    }
+
+    if (mode === "session-host") {
+      const parentPid = Number(process.env.OPENCODE_SANDBOX_PARENT_PID || 0)
+      if (parentPid > 0) {
+        const timer = setInterval(() => {
+          try {
+            process.kill(parentPid, 0)
+          } catch {
+            try {
+              child.kill("SIGKILL")
+            } catch {
+              // ignore
+            }
+            cleanup()
+            process.exit(0)
+          }
+        }, 5000)
+        timer.unref?.()
+      }
     }
 
     child.stdout?.on("data", (chunk) => process.stdout.write(chunk))

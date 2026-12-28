@@ -20,6 +20,7 @@ import {
   resolveEffectivePolicy,
 } from "./policy.ts"
 import { enforceToolPaths } from "./path-policy.ts"
+import { SessionSandboxManager } from "./session-sandbox.ts"
 import { collectTrustedReferencePaths, readTrustedGlobalReferences } from "./references.ts"
 import { evaluateDestination } from "./proxy.ts"
 import {
@@ -283,6 +284,41 @@ export default Plugin.define({
       return support
     }
 
+    const pendingShellSessions = new Map<string, Array<{ sessionID: string; cwd: string; createdAt: number }>>()
+    const registerPendingShellSession = (command: unknown, sessionID: unknown, workdir: unknown): void => {
+      if (typeof command !== "string" || typeof sessionID !== "string") return
+      const requestedWorkdir =
+        typeof workdir === "string" && workdir.length > 0
+          ? path.resolve(ctx.location.directory, workdir)
+          : ctx.location.directory
+      const now = Date.now()
+      const queue = (pendingShellSessions.get(command) ?? []).filter((item) => now - item.createdAt < 60_000)
+      queue.push({ sessionID, cwd: canonicalPath(requestedWorkdir), createdAt: now })
+      pendingShellSessions.set(command, queue.slice(-50))
+    }
+    const consumePendingShellSession = (
+      command: unknown,
+      cwd: string,
+      preferredSessionID?: string,
+    ): string | undefined => {
+      if (typeof command !== "string") return undefined
+      const queue = pendingShellSessions.get(command)
+      if (!queue || queue.length === 0) return undefined
+      const now = Date.now()
+      while (queue.length > 0 && now - (queue[0]?.createdAt ?? 0) >= 60_000) queue.shift()
+      if (queue.length === 0) {
+        pendingShellSessions.delete(command)
+        return undefined
+      }
+      let index = preferredSessionID ? queue.findIndex((item) => item.sessionID === preferredSessionID) : -1
+      if (index === -1) index = queue.findIndex((item) => item.cwd === cwd)
+      if (index === -1) index = 0
+      const [entry] = queue.splice(index, 1)
+      if (queue.length === 0) pendingShellSessions.delete(command)
+      return entry?.sessionID
+    }
+    const sessionSandbox = new SessionSandboxManager({ runnerPath: RUNNER_PATH, debug: DEBUG })
+
     // ------------------------------------------------------------------
     // Shell commands
     // ------------------------------------------------------------------
@@ -291,7 +327,9 @@ export default Plugin.define({
       // configured copy of this plugin): the first hook wins.
       if (event.shell === RUNNER_PATH || (event as any)[WRAPPED_EVENT] === true) return
       const requestedCwd = event.cwd || ctx.location.directory
-      const { policy, sandbox } = await policyFor(requestedCwd, event.env ?? process.env, { prepare: true })
+      const { policy, sandbox } = await policyFor(ctx.location.directory, event.env ?? process.env, {
+        prepare: true,
+      })
       if (!sandbox.enabled || !policy) return
 
       assertSupported(sandbox, policy)
@@ -315,6 +353,35 @@ export default Plugin.define({
         )
       }
 
+      const preferredSessionID =
+        event.env && typeof event.env.OPENCODE_SESSION_ID === "string" ? event.env.OPENCODE_SESSION_ID : undefined
+      // Session sharing uses a Unix domain socket; keep Windows on the
+      // per-command sandbox path until a named-pipe transport is validated.
+      const sessionID =
+        process.platform === "win32"
+          ? undefined
+          : consumePendingShellSession(event.command, safeCwd, preferredSessionID)
+      let sessionSocket: string | undefined
+      if (sessionID) {
+        try {
+          const commandEnv = event.env ?? process.env
+          const bunExecutable = findBunExecutable(commandEnv, [
+            ctx.location.directory,
+            ...(policy.filesystem?.readwritePaths ?? []),
+          ])
+          const handle = await sessionSandbox.ensure({
+            sessionID,
+            policy,
+            env: commandEnv,
+            cwd: safeCwd,
+            bunExecutable,
+          })
+          sessionSocket = handle.socketPath
+        } catch (error) {
+          throw new Error(`opencode-sandbox: could not start shared session sandbox: ${errorMessage(error)}`)
+        }
+      }
+
       const originalShell = event.shell
       const env = { ...(event.env ?? process.env) }
       const writableRoots = [ctx.location.directory, ...(policy.filesystem?.readwritePaths ?? [])]
@@ -331,6 +398,7 @@ export default Plugin.define({
       env.OPENCODE_SANDBOX_CWD = safeCwd
       env.OPENCODE_SANDBOX_TIMEOUT = String(event.timeout ?? 0)
       env.OPENCODE_SANDBOX_MODE = "shell"
+      if (sessionSocket) env.OPENCODE_SANDBOX_SESSION_SOCKET = sessionSocket
       if (DEBUG) env.OPENCODE_SANDBOX_DEBUG = "1"
       event.cwd = safeCwd
       event.env = env
@@ -343,7 +411,12 @@ export default Plugin.define({
     // (Copilot's built-in file tools do the same best-effort check).
     // ------------------------------------------------------------------
     const toolHookRegistration = await ctx.tool.hook("execute.before", async (event) => {
-      if (event.tool === "shell") return
+      if (event.tool === "shell") {
+        const input =
+          event.input && typeof event.input === "object" ? (event.input as Record<string, unknown>) : {}
+        registerPendingShellSession(input.command, event.sessionID, input.workdir)
+        return
+      }
       const { policy, sandbox } = await policyFor(ctx.location.directory, process.env, { prepare: false })
       if (!sandbox.enabled || !policy) return
       enforceToolPaths(policy, event.tool, event.input, {
@@ -596,6 +669,7 @@ export default Plugin.define({
           }
         }
       }
+      await sessionSandbox.dispose()
     }
   },
 })

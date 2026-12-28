@@ -142,11 +142,40 @@ Additional plugin-specific options:
 
 | OpenCode surface | Mechanism | Notes |
 | --- | --- | --- |
-| Shell tool / `shell` API | `ctx.shell.hook("create.before")` rewrites `event.shell` to `src/runner.ts`; the runner launches the real shell through `spawnSandboxFromConfig` from `@microsoft/mxc-sdk` | Preserves command, cwd, timeout, shell type, and environment. Streams stdout/stderr and propagates exit codes. |
+| Shell tool / `shell` API | `ctx.shell.hook("create.before")` rewrites `event.shell` to `src/runner.ts`; shell tool calls in the same session share one long-lived MXC sandbox, while direct/sessionless shell calls launch a fresh sandbox through `spawnSandboxFromConfig` from `@microsoft/mxc-sdk` | Preserves command, cwd, timeout, shell type, and environment. Streams stdout/stderr and propagates exit codes. |
 | Built-in file tools (`read`, `write`, `edit`, `patch`, `glob`, `grep`) | `ctx.tool.hook("execute.before")` checks every path the call touches against the same resolved policy | Software-enforced best-effort check, like Copilot's built-in file tools. Symlinks are resolved to their targets. |
 | Local stdio MCP servers | `ctx.mcp.transform` wraps `command` with `bun src/runner.ts` in `OPENCODE_SANDBOX_MODE=exec` | Controlled by `sandboxMcpServers`. Remote MCP servers are not wrapped. |
 | `sandbox_policy` tool | `ctx.tool.transform` registers a tool that prints the effective policy | Equivalent of `/sandbox policy` / `/sandbox status`. |
 | LSP servers, extension processes | Not available | OpenCode's plugin API exposes no hook for their process launch; the policy report lists this as not enforced. |
+
+### Session-shared sandbox
+
+Shell tool calls within one OpenCode session share a single MXC sandbox:
+
+- `ctx.tool.hook("execute.before")` records the `sessionID` for each `shell` tool call.
+- `ctx.shell.hook("create.before")` matches that call and asks `SessionSandboxManager` (`src/session-sandbox.ts`) for the session's sandbox.
+- On first use, the manager starts one detached host runner (`src/runner.ts --session-host`), which launches **one** MXC sandbox running `src/sandbox-supervisor.ts`.
+- The supervisor listens on a Unix socket and executes every subsequent command for that session inside the same sandbox.
+- Each per-call runner (`src/runner.ts`) connects to that socket, streams stdout/stderr, and returns the exit code.
+- Hooks, commands, background processes, and policy checks still run; the shared sandbox is reused until the plugin is disposed or the resolved policy changes.
+
+Shared across shell tool calls in the same session:
+- PID, mount, and network namespaces
+- ephemeral root filesystem and `/home/...` sandbox view
+- background processes started inside the sandbox
+- network namespace and local sandbox proxy
+- effective sandbox policy
+
+Not shared:
+- Each command still runs in a fresh shell process, so `cd` and `export` do not persist between calls (files and processes do).
+- Different sessions get different sandboxes.
+- Local MCP servers remain separate long-lived sandboxed processes, not part of the shell session sandbox.
+
+Fallbacks / lifecycle:
+- Calls without a matched shell tool session (for example direct `Session.shell` API calls, or calls in tests) still get the per-command sandbox.
+- If the resolved policy changes, the existing session sandbox is stopped and a new one is started with the new policy.
+- On plugin cleanup, the host runner and sandbox supervisor are terminated and their temporary session directory is removed.
+- Session sharing uses a Unix domain socket; Windows currently stays on the per-command sandbox path.
 
 ### How shell wrapping works
 
@@ -349,6 +378,7 @@ Network:
 | Extra CA certificates | ✅ |
 | Local-network toggle | ✅ via proxy; bubblewrap ingress remains private namespace |
 | Local MCP server sandboxing | ✅ `sandboxMcpServers` |
+| Session-shared shell sandbox | ✅ one long-lived MXC sandbox per OpenCode session via `src/session-sandbox.ts` + `src/sandbox-supervisor.ts`; policy changes restart it; different sessions are isolated |
 | LSP / extension sandboxing | ❌ no OpenCode plugin hook (reported) |
 | Built-in file tools follow policy | ✅ best-effort software check |
 | `sandbox_policy` inspection tool | ✅ |
@@ -426,7 +456,7 @@ bun run typecheck
 
 The test suite includes:
 - Unit tests for config merging/validation, path expansion, policy assembly, OpenCode runtime-path discovery, trusted reference filtering, path enforcement, host-rule evaluation, the local filtering proxy (including host rules, upstream CONNECT chaining, upstream credentials, and CA bundle validation), Git config isolation/identity restoration, and model-facing sandbox reminders.
-- Real end-to-end tests that invoke the OpenCode plugin hook and then run commands through the MXC launcher on the host (when MXC is supported), covering filesystem denial, missing denied paths, OpenCode runtime path read/write/secrets exclusion, device-level reference read-only access with project-only exclusion, network denial, host allow/block rules through the proxy, restored Git identity, exec/MCP mode, and timeout reporting.
+- Real end-to-end tests that invoke the OpenCode plugin hook and then run commands through the MXC launcher on the host (when MXC is supported), covering filesystem denial, missing denied paths, OpenCode runtime path read/write/secrets exclusion, device-level reference read-only access with project-only exclusion, session-shared sandbox behavior across multiple shell calls, network denial, host allow/block rules through the proxy, restored Git identity, exec/MCP mode, and timeout reporting.
 
 Manual CLI sanity checks:
 
