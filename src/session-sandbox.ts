@@ -76,7 +76,9 @@ export class SessionSandboxManager {
   constructor(options: SessionSandboxManagerOptions) {
     this.runnerPath = options.runnerPath
     this.debug = options.debug === true
-    this.tempRoot = options.tempRoot ?? path.join(os.tmpdir(), "opencode-sb-sessions")
+    const home = process.env.HOME || os.homedir()
+    const dataHome = process.env.XDG_DATA_HOME || path.join(home, ".local", "share")
+    this.tempRoot = options.tempRoot ?? path.join(dataHome, "opencode", "sandbox-sessions")
     this.spawnProcess = options.spawnProcess ?? spawn
   }
 
@@ -120,6 +122,12 @@ export class SessionSandboxManager {
     const readyPath = path.join(runDir, "ready")
     const supervisorPath = path.join(rootDir, "supervisor.ts")
 
+    fs.mkdirSync(this.tempRoot, { recursive: true, mode: 0o700 })
+    try {
+      fs.chmodSync(this.tempRoot, 0o700)
+    } catch {
+      // ignore
+    }
     fs.rmSync(rootDir, { recursive: true, force: true })
     fs.mkdirSync(runDir, { recursive: true, mode: 0o700 })
     try {
