@@ -142,7 +142,7 @@ Additional plugin-specific options:
 
 | OpenCode surface | Mechanism | Notes |
 | --- | --- | --- |
-| Shell tool / `shell` API | `ctx.shell.hook("create.before")` rewrites `event.shell` to `src/runner.ts`; shell tool calls in the same session share one long-lived MXC sandbox, while direct/sessionless shell calls launch a fresh sandbox through `spawnSandboxFromConfig` from `@microsoft/mxc-sdk` | Preserves command, cwd, timeout, shell type, and environment. Streams stdout/stderr and propagates exit codes. |
+| Shell tool / `shell` API | `ctx.shell.hook("create.before")` rewrites `event.shell` to `src/runner.ts`; shell tool calls in the same session share one long-lived MXC sandbox, while direct/sessionless shell calls launch a fresh sandbox through `spawnWithExtendedOptions(..., { stdio: "inherit" })` from `@microsoft/mxc-sdk/v1` | Preserves command, cwd, timeout, shell type, and environment. Streams stdout/stderr and propagates exit codes. |
 | Built-in file tools (`read`, `write`, `edit`, `patch`, `glob`, `grep`) | `ctx.tool.hook("execute.before")` checks every path the call touches against the same resolved policy | Software-enforced best-effort check, like Copilot's built-in file tools. Symlinks are resolved to their targets. |
 | Local stdio MCP servers | `ctx.mcp.transform` wraps `command` with `bun src/runner.ts` in `OPENCODE_SANDBOX_MODE=exec` | Controlled by `sandboxMcpServers`. Remote MCP servers are not wrapped. |
 | `sandbox_policy` tool | `ctx.tool.transform` registers a tool that prints the effective policy | Equivalent of `/sandbox policy` / `/sandbox status`. |
@@ -182,16 +182,16 @@ Fallbacks / lifecycle:
 OpenCode's shell service runs the shell with `["-c", command]` (with shell-specific variants). The plugin changes `event.shell` to the launcher and passes the resolved policy through `OPENCODE_SANDBOX_POLICY`. The runner:
 
 1. Rebuilds the original shell invocation with proper quoting.
-2. Builds an MXC `SandboxPolicy` from the resolved filesystem and network policy.
+2. Builds an MXC `ContainerRequest` from the resolved filesystem and network policy.
 3. Starts a local filtering proxy when host rules or an upstream proxy are configured; otherwise MXC enforces a direct egress allow/deny policy.
-4. Calls `createConfigFromPolicy` + `spawnSandboxFromConfig(config, { usePty: false })`.
+4. Calls `spawnWithExtendedOptions(request, { stdio: "inherit" })` from `@microsoft/mxc-sdk/v1`.
 5. Forwards stdin/stdout/stderr, signals, and the exit code.
 
 ### Network model
 
 - `allowOutbound` maps to MXC egress allow/deny when no local filtering proxy is active.
-- The runner starts a loopback HTTP(S) proxy (`src/proxy.ts`) inside the runner process whenever `allowedHosts` / `blockedHosts` / `proxy` are configured **or `allowLocalNetwork` is enabled** (the default). It passes the proxy URL to MXC (`runtimeConfig.networkProxy`) and sets `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` (and lowercase variants) in the sandboxed environment. MXC then denies direct egress and host-loopback access, and the local proxy is the only exit.
-- This proxy is what implements `allowLocalNetwork`: MXC's Linux Bubblewrap backend rejects `network.ingress.hostLoopback: "allow"` (the sandbox loopback belongs to its own network namespace), and MXC requires `network.egress.default: "deny"` whenever `runtimeConfig.networkProxy` is used. The plugin therefore always sends `ingress: { default: "deny", hostLoopback: "deny" }` to MXC and evaluates loopback destinations in the local filtering proxy.
+- The runner starts a loopback HTTP(S) proxy (`src/proxy.ts`) inside the runner process whenever `allowedHosts` / `blockedHosts` / `proxy` are configured **or `allowLocalNetwork` is enabled** (the default). It passes the proxy URL to MXC (`network.runtimeConfig.networkProxy`) and sets `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` (and lowercase variants) in the sandboxed environment. MXC then denies direct egress and host-loopback access, and the local proxy is the only exit.
+- This proxy is what implements `allowLocalNetwork`: MXC's Linux Bubblewrap backend rejects `network.ingress.hostLoopback: "allow"` (the sandbox loopback belongs to its own network namespace), and MXC requires `network.egress.default: "deny"` whenever `network.runtimeConfig.networkProxy` is used. The plugin therefore always sends `ingress: { default: "deny", hostLoopback: "deny" }` to MXC and evaluates loopback destinations in the local filtering proxy.
 - With the proxy active, only clients that honor the HTTP(S) proxy environment variables (and `NODE_USE_ENV_PROXY=1` for Node) can reach the network; direct raw TCP/UDP sockets and clients that ignore proxy variables are denied by MXC. This includes the default configuration because `allowLocalNetwork` defaults to `true`. Host-side connections into sandbox listeners are not provided.
 - When `allowLocalNetwork` is disabled and no host rules or upstream proxy are configured, the local filtering proxy is not started; MXC directly enforces `allowOutbound` for egress and keeps host-loopback access denied.
 - HTTPS traffic is tunnelled through the proxy with `CONNECT`; request headers inside the tunnel are not inspected or rewritten.
@@ -212,7 +212,7 @@ When `allowTempStorage` is on:
 - `$TMPDIR` or `/tmp` is read/write.
 
 When `allowDevToolAccess` is on:
-- `getAvailableToolsPolicy(env)` from `@microsoft/mxc-sdk`, plus the user profile application directories (`~/.local/bin`, `~/.local/lib` on macOS/Linux; `%LOCALAPPDATA%\\Programs\\*` on Windows).
+- `policy.filesystem.getAvailableToolsPolicy(env)` from `@microsoft/mxc-sdk/v1`, plus the user profile application directories (`~/.local/bin`, `~/.local/lib` on macOS/Linux; `%LOCALAPPDATA%\\Programs\\*` on Windows).
 - Copilot's toolchain variables: `PATH`, `PYTHONPATH`, `PYTHONHOME`, `JAVA_HOME`, `GOPATH`, `GOROOT`, `LD_LIBRARY_PATH`, `NODE_PATH`, `PSModulePath`, `VIRTUAL_ENV`, `CONDA_PREFIX`, `DOTNET_ROOT`, `RUSTUP_HOME`, `GIT_*`, `BAZEL*`, `VCPKG_ROOT`, `VCINSTALLDIR`, `VSINSTALLDIR`, etc. (read-only; system-critical directories and filesystem roots excluded).
 - Existing shared build caches are read/write, including Cargo home, pnpm home, Go build cache, ccache/sccache, GitHub CLI cache, Gradle, npm cache, pip/uv/yarn caches, Bun install cache, Playwright/Puppeteer caches, NuGet packages and Go module cache.
 

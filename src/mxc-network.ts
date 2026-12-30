@@ -1,7 +1,7 @@
-import type { SandboxPolicy } from "@microsoft/mxc-sdk"
+import type { NetworkPolicy } from "@microsoft/mxc-sdk/v1"
 import type { EffectiveNetworkPolicy } from "./types.ts"
 
-export type MxcNetworkPolicy = NonNullable<SandboxPolicy["network"]>
+export type MxcNetworkPolicy = NetworkPolicy
 
 /**
  * Translate the effective network policy into MXC's directional network block.

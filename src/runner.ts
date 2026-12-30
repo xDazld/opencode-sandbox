@@ -5,9 +5,9 @@
  * OpenCode's `shell.create.before` hook can rewrite the executable and
  * environment of a shell command. The plugin points `event.shell` at this
  * file; OpenCode then invokes it as `<runner> -c <command>` with the hook's
- * environment. The runner builds an MXC policy from the resolved policy JSON
+ * environment. The runner builds an MXC request from the resolved policy JSON
  * in OPENCODE_SANDBOX_POLICY, launches the real shell through
- * `@microsoft/mxc-sdk`, and forwards I/O and the exit code.
+ * `@microsoft/mxc-sdk/v1`, and forwards I/O and the exit code.
  *
  * In MCP mode (OPENCODE_SANDBOX_MODE=exec) the arguments after the script are
  * executed directly as a command instead.
@@ -17,8 +17,8 @@ import fs from "node:fs"
 import net from "node:net"
 import os from "node:os"
 import path from "node:path"
-import { createConfigFromPolicy, getPlatformSupport, spawnSandboxFromConfig } from "@microsoft/mxc-sdk"
-import type { SandboxPolicy } from "@microsoft/mxc-sdk"
+import { getPlatformSupport, spawnWithExtendedOptions } from "@microsoft/mxc-sdk/v1"
+import type { Containment, ContainerRequest, NetworkPolicy } from "@microsoft/mxc-sdk/v1"
 import { prepareExtraCaCertificates } from "./ca.ts"
 import type { ExtraCaBundle } from "./ca.ts"
 import { applyGitConfigEnv, prepareGitConfig } from "./git-config.ts"
@@ -261,7 +261,9 @@ async function main() {
   const cwd = process.env.OPENCODE_SANDBOX_CWD || process.cwd()
   const timeout = Number(process.env.OPENCODE_SANDBOX_TIMEOUT || 0)
   const mode = process.env.OPENCODE_SANDBOX_MODE || "shell"
-  const containment = policy.containment && policy.containment !== "process" ? policy.containment : "process"
+  const containment: Containment = {
+    type: policy.containment && policy.containment !== "process" ? policy.containment : "process",
+  }
 
   const cwdAccess = checkPathAccess(policy, cwd, "read", {
     cwd,
@@ -332,8 +334,8 @@ async function main() {
     if (ca) Object.assign(childEnv, ca.env)
 
     const networkPolicy: EffectiveNetworkPolicy = policy.network
-    let mxcNetwork: NonNullable<SandboxPolicy["network"]>
-    let runtimeConfig: SandboxPolicy["runtimeConfig"] | undefined
+    let mxcNetwork: NetworkPolicy
+    let runtimeConfig: NetworkPolicy["runtimeConfig"] | undefined
     if (networkPolicy.useLocalProxy) {
       proxy = await startSandboxProxy({
         network: networkPolicy,
@@ -390,31 +392,25 @@ async function main() {
     }
     const mxcTimeout = mode === "session-host" ? 0 : timeout
 
-    const mxcPolicy: SandboxPolicy = {
-      version: policy.version || "0.8.0-alpha",
+    const request: ContainerRequest = {
+      command: commandLine,
       filesystem: {
         readwritePaths,
         readonlyPaths,
         deniedPaths: policy.filesystem?.deniedPaths ?? [],
       },
-      network: mxcNetwork,
-      ...(runtimeConfig ? { runtimeConfig } : {}),
+      network: runtimeConfig ? { ...mxcNetwork, runtimeConfig } : mxcNetwork,
       timeoutMs: mxcTimeout > 0 ? mxcTimeout : 0,
+      containment,
+      workingDirectory: cwd,
+      environment: childEnv,
     }
 
-    const config = createConfigFromPolicy(mxcPolicy, containment)
-    if (!config.process) config.process = { commandLine: "" }
-    config.process.commandLine = commandLine
-    config.process.cwd = cwd
-    if (mxcTimeout > 0) config.process.timeout = mxcTimeout
-
     debugLog(`launching in sandbox: ${commandLine}`)
-    const child = spawnSandboxFromConfig(
-      config,
-      { usePty: false, debug: DEBUG },
-      cwd,
-      childEnv,
-    )
+    // Inherit this runner's stdio so the workload talks to OpenCode's pipes
+    // directly. The SDK's pipe mode relies on Node's net.Socket({ fd }), which
+    // does not deliver output under Bun.
+    const child = await spawnWithExtendedOptions(request, { stdio: "inherit" })
 
     let finished = false
     const finish = (code: number) => {
@@ -437,7 +433,7 @@ async function main() {
             process.kill(parentPid, 0)
           } catch {
             try {
-              child.kill("SIGKILL")
+              child.kill()
             } catch {
               // ignore
             }
@@ -449,31 +445,42 @@ async function main() {
       }
     }
 
-    child.stdout?.on("data", (chunk) => process.stdout.write(chunk))
-    child.stderr?.on("data", (chunk) => process.stderr.write(chunk))
-    child.stdin?.on("error", () => {})
-    process.stdin.on("error", () => {})
-    if (child.stdin) process.stdin.pipe(child.stdin)
-
-    child.on("error", (error) => {
-      process.stderr.write(`opencode-sandbox: failed to start sandboxed command: ${error.message}\n`)
-      finish(125)
-    })
-    child.on("close", (code, signal) => {
-      finish(typeof code === "number" ? code : signalExitCode(signal))
-    })
-
+    let forwardedSignal: NodeJS.Signals | undefined
     const signals: NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"]
     for (const signal of signals) {
       process.on(signal, () => {
+        forwardedSignal = signal
         try {
-          child.kill(signal)
+          child.kill()
         } catch {
           // ignore
         }
       })
     }
     process.on("exit", cleanup)
+
+    try {
+      const result = await child.wait()
+      if (result.timedOut) {
+        process.stderr.write(
+          mxcTimeout > 0
+            ? `opencode-sandbox: command timed out after ${mxcTimeout}ms\n`
+            : "opencode-sandbox: command timed out\n",
+        )
+      }
+      const exitCode = result.timedOut
+        ? result.exitCode > 0
+          ? result.exitCode
+          : 124
+        : result.exitCode < 0
+          ? signalExitCode(forwardedSignal ?? null)
+          : result.exitCode
+      finish(exitCode)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      process.stderr.write(`opencode-sandbox: failed to run sandboxed command: ${message}\n`)
+      finish(125)
+    }
   } catch (error) {
     cleanup()
     const message = error instanceof Error ? error.message : String(error)

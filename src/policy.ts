@@ -13,7 +13,7 @@ import fs from "node:fs"
 import net from "node:net"
 import os from "node:os"
 import path from "node:path"
-import { getAvailableToolsPolicy, getTemporaryFilesPolicy } from "@microsoft/mxc-sdk"
+import { policy as mxcPolicy, SDK_CONTRACT_VERSION } from "@microsoft/mxc-sdk/v1"
 import { expandConfigValue, resolveUserPath } from "./config.ts"
 import type {
   EffectiveNetworkPolicy,
@@ -23,7 +23,7 @@ import type {
   SandboxConfig,
 } from "./types.ts"
 
-export const MXC_POLICY_VERSION = "0.8.0-alpha"
+export const MXC_POLICY_VERSION = SDK_CONTRACT_VERSION
 
 export const LINUX_SYSTEM_READONLY_PATHS = Object.freeze([
   "/bin",
@@ -717,14 +717,14 @@ export function resolveEffectivePolicy({
 
   // Temporary storage.
   if (sandbox.allowTempStorage) {
-    const temp = getTemporaryFilesPolicy(env)
+    const temp = mxcPolicy.filesystem.getTemporaryFilesPolicy(env)
     for (const p of temp.readwritePaths) addPath(readwritePaths, p)
     sections.temp = temp
   }
 
   // Developer-tool access.
   if (sandbox.allowDevToolAccess) {
-    const tools = getAvailableToolsPolicy(env)
+    const tools = mxcPolicy.filesystem.getAvailableToolsPolicy(env)
     const profilePaths = discoverUserProfilePaths(env, platform)
     const envTools = discoverToolPathsFromEnv(env, platform)
     const caches = discoverWritableCacheDirs(env, { prepare, platform })

@@ -9,7 +9,7 @@ import fs from "node:fs"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { Plugin } from "@opencode/plugin"
-import { getPlatformSupport } from "@microsoft/mxc-sdk"
+import { getPlatformSupport } from "@microsoft/mxc-sdk/v1"
 import { loadSandboxConfig } from "./config.ts"
 import {
   MXC_POLICY_VERSION,
