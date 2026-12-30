@@ -235,6 +235,32 @@ testMxc("end-to-end: shell hook + MXC runner enforces filesystem policy", async 
   assert.equal(fs.existsSync(path.join(ws.outside, "created")), false)
 })
 
+testMxc("end-to-end: bundled Bun host executable runs the shell sandbox without leaking BUN_BE_BUN", async () => {
+  if (process.platform === "win32") return
+  const ws = setupWorkspace()
+  const originalExecPath = process.execPath
+  const bundledExecutable = path.join(ws.root, "opencode")
+  fs.symlinkSync(process.execPath, bundledExecutable)
+  process.execPath = bundledExecutable
+  cleanups.push(() => {
+    process.execPath = originalExecPath
+  })
+  const sandbox = {
+    ...baseSandbox,
+    userPolicy: { network: { allowOutbound: false, allowLocalNetwork: false } },
+  }
+  const result = await runSandboxed({
+    directory: ws.work,
+    sandbox,
+    command: 'echo bundled-ok; echo "be_bun=${BUN_BE_BUN:-unset}"',
+    extraEnv: { HOME: ws.home, TMPDIR: ws.tmp },
+  })
+  assert.equal(result.code, 0, result.stderr + result.stdout)
+  assert.equal(result.event.env.OPENCODE_SANDBOX_BUN, bundledExecutable)
+  assert.match(result.stdout, /bundled-ok/)
+  assert.ok(result.stdout.includes(`be_bun=${process.env.BUN_BE_BUN ?? "unset"}`))
+})
+
 testMxc("end-to-end: missing denied path is created and blocked", async () => {
   const ws = setupWorkspace()
   const locked = path.join(ws.work, "locked.txt")
@@ -586,6 +612,61 @@ testMxc("end-to-end: shell tool calls in the same session share one sandbox", as
   }
 })
 
+testMxc("end-to-end: session sandbox uses the bundled Bun host executable", async () => {
+  if (process.platform === "win32") return
+  const ws = setupWorkspace()
+  const originalExecPath = process.execPath
+  const bundledExecutable = path.join(ws.root, "opencode")
+  fs.symlinkSync(process.execPath, bundledExecutable)
+  process.execPath = bundledExecutable
+  cleanups.push(() => {
+    process.execPath = originalExecPath
+  })
+  const sandbox = {
+    ...baseSandbox,
+    userPolicy: { network: { allowOutbound: false, allowLocalNetwork: false } },
+  }
+  const fake = makeFakeContext(ws.work, { sandbox })
+  const cleanup = await plugin.setup(fake.ctx)
+  try {
+    const command = 'echo session-bundled; echo "be_bun=${BUN_BE_BUN:-unset}"'
+    await fake.toolHooks["execute.before"]!({
+      tool: "shell",
+      codemode: false,
+      sessionID: "ses_bundled",
+      agent: "build",
+      messageID: "msg_test",
+      id: "call_test",
+      input: { command },
+    })
+    const eventEnv: Record<string, string | undefined> = {
+      ...testProcessEnv(),
+      HOME: ws.home,
+      TMPDIR: ws.tmp,
+    }
+    const event = {
+      command,
+      cwd: ws.work,
+      timeout: 0,
+      shell: "/bin/bash",
+      env: eventEnv,
+    }
+    await fake.shellHooks["create.before"]!(event)
+    assert.equal(event.env.OPENCODE_SANDBOX_BUN, bundledExecutable)
+    assert.equal(typeof event.env.OPENCODE_SANDBOX_SESSION_SOCKET, "string")
+    const result = await runProcess(event.shell, ["-c", event.command], {
+      cwd: event.cwd,
+      env: event.env,
+      timeout: 30000,
+    })
+    assert.equal(result.code, 0, result.stderr + result.stdout)
+    assert.match(result.stdout, /session-bundled/)
+    assert.ok(result.stdout.includes(`be_bun=${process.env.BUN_BE_BUN ?? "unset"}`))
+  } finally {
+    if (cleanup) await cleanup()
+  }
+})
+
 testMxc("end-to-end: OpenCode configuration files are read-only inside the sandbox", async () => {
   const ws = setupWorkspace()
   const openCodeDir = path.join(ws.work, ".opencode")
@@ -650,9 +731,10 @@ testMxc("end-to-end: exec mode (MCP) streams stdin/stdout inside the sandbox", a
     '  const fs = require("node:fs")',
     '  let secret = "unreadable"',
     '  try { secret = fs.readFileSync(process.env.OUTSIDE_SECRET, "utf8") } catch (error) { secret = error.code }',
-    '  console.log("EXEC-OK:" + data.trim() + ":" + secret)',
+    '  console.log("EXEC-OK:" + data.trim() + ":" + secret + ":" + (process.env.BUN_BE_BUN ?? "unset"))',
     '})',
   ].join("\n")
+  const originalBunBeBun = process.env.BUN_BE_BUN ?? null
   const child = spawn(RUNNER_PATH, [process.execPath, "-e", code], {
     cwd: ws.work,
     env: {
@@ -660,6 +742,8 @@ testMxc("end-to-end: exec mode (MCP) streams stdin/stdout inside the sandbox", a
       HOME: ws.home,
       TMPDIR: ws.tmp,
       OUTSIDE_SECRET: path.join(ws.outside, "secret.txt"),
+      BUN_BE_BUN: "1",
+      OPENCODE_SANDBOX_ORIGINAL_BUN_BE_BUN: Buffer.from(JSON.stringify(originalBunBeBun)).toString("base64"),
       OPENCODE_SANDBOX_POLICY: Buffer.from(JSON.stringify(policy)).toString("base64"),
       OPENCODE_SANDBOX_CWD: ws.work,
       OPENCODE_SANDBOX_MODE: "exec",
@@ -675,7 +759,7 @@ testMxc("end-to-end: exec mode (MCP) streams stdin/stdout inside the sandbox", a
   child.stdin.end()
   const exitCode = await new Promise((resolve) => child.on("close", resolve))
   assert.equal(exitCode, 0, stderr)
-  assert.equal(stdout.trim(), "EXEC-OK:hello-stdin:ENOENT")
+  assert.equal(stdout.trim(), `EXEC-OK:hello-stdin:ENOENT:${originalBunBeBun ?? "unset"}`)
 })
 
 testMxc("end-to-end: auth.git restores host identity and isolates global Git config", async () => {

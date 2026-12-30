@@ -18,6 +18,23 @@ import net from "node:net"
 import os from "node:os"
 import path from "node:path"
 
+// BUN_BE_BUN may have launched this supervisor through a compiled Bun host
+// (e.g. OpenCode's bundled runtime). Restore the host's original value (or
+// remove it) before sandboxed commands are spawned.
+const originalBunBeBun = process.env.OPENCODE_SANDBOX_ORIGINAL_BUN_BE_BUN
+delete process.env.OPENCODE_SANDBOX_ORIGINAL_BUN_BE_BUN
+if (originalBunBeBun === undefined) {
+  delete process.env.BUN_BE_BUN
+} else {
+  try {
+    const parsed = JSON.parse(Buffer.from(originalBunBeBun, "base64").toString("utf8"))
+    if (typeof parsed === "string") process.env.BUN_BE_BUN = parsed
+    else delete process.env.BUN_BE_BUN
+  } catch {
+    delete process.env.BUN_BE_BUN
+  }
+}
+
 interface ExecRequest {
   type: "exec"
   argv: string[]

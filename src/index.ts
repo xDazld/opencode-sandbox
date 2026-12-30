@@ -73,8 +73,15 @@ function findBunExecutable(env: NodeJS.ProcessEnv, excludedRoots: string[] = [])
   ) {
     return env.OPENCODE_SANDBOX_BUN
   }
-  const execName = path.basename(process.execPath || "").toLowerCase()
-  if ((execName === "bun" || execName === "bun.exe") && !isExcluded(process.execPath)) return process.execPath
+  const execPath = process.execPath || ""
+  if (execPath && !isExcluded(execPath)) {
+    const execName = path.basename(execPath).toLowerCase()
+    if (execName === "bun" || execName === "bun.exe") return execPath
+    // A compiled Bun application (such as OpenCode) can act as the Bun CLI
+    // when launched with BUN_BE_BUN=1, so prefer the bundled runtime over an
+    // external `bun` install.
+    if (typeof process.versions.bun === "string" && process.versions.bun.length > 0) return execPath
+  }
   const names = process.platform === "win32" ? ["bun.exe", "bun"] : ["bun"]
   for (const dir of (env.PATH || "").split(path.delimiter)) {
     if (!dir) continue
@@ -353,6 +360,11 @@ export default Plugin.define({
         )
       }
 
+      const commandEnv = event.env ?? process.env
+      const bunExecutable = findBunExecutable(commandEnv, [
+        ctx.location.directory,
+        ...(policy.filesystem?.readwritePaths ?? []),
+      ])
       const preferredSessionID =
         event.env && typeof event.env.OPENCODE_SESSION_ID === "string" ? event.env.OPENCODE_SESSION_ID : undefined
       // Session sharing uses a Unix domain socket; keep Windows on the
@@ -364,11 +376,6 @@ export default Plugin.define({
       let sessionSocket: string | undefined
       if (sessionID) {
         try {
-          const commandEnv = event.env ?? process.env
-          const bunExecutable = findBunExecutable(commandEnv, [
-            ctx.location.directory,
-            ...(policy.filesystem?.readwritePaths ?? []),
-          ])
           const handle = await sessionSandbox.ensure({
             sessionID,
             policy,
@@ -383,7 +390,7 @@ export default Plugin.define({
       }
 
       const originalShell = event.shell
-      const env = { ...(event.env ?? process.env) }
+      const env = { ...commandEnv }
       const writableRoots = [ctx.location.directory, ...(policy.filesystem?.readwritePaths ?? [])]
       const originalPath = env.PATH
       env.OPENCODE_SANDBOX_ORIGINAL_PATH = Buffer.from(JSON.stringify(originalPath ?? null)).toString("base64")
@@ -393,6 +400,9 @@ export default Plugin.define({
         .filter((value) => typeof value === "string" && value.length > 0)
         .join(" ")
       env.OPENCODE_SANDBOX_BUN_OPTIONS = Buffer.from(JSON.stringify(originalBunOptions ?? null)).toString("base64")
+      env.OPENCODE_SANDBOX_ORIGINAL_BUN_BE_BUN = Buffer.from(JSON.stringify(env.BUN_BE_BUN ?? null)).toString("base64")
+      env.OPENCODE_SANDBOX_BUN = bunExecutable
+      env.OPENCODE_SANDBOX_BUN_CONFIG = process.platform === "win32" ? "NUL" : "/dev/null"
       env.OPENCODE_SANDBOX_POLICY = Buffer.from(JSON.stringify(policy)).toString("base64")
       env.OPENCODE_SANDBOX_SHELL = originalShell
       env.OPENCODE_SANDBOX_CWD = safeCwd
@@ -582,10 +592,15 @@ export default Plugin.define({
             // that launches MXC. Pass them through the sandbox policy channel
             // and apply them only to the sandboxed child.
             target.environment = {
+              // Compiled Bun hosts (OpenCode) need this to act as the Bun CLI.
+              BUN_BE_BUN: "1",
               BUN_OPTIONS: BUN_SAFE_OPTIONS,
               PATH: sanitizeHostPath(process.env.PATH, excludedBunRoots),
               OPENCODE_SANDBOX_ORIGINAL_PATH: Buffer.from(JSON.stringify(process.env.PATH ?? null)).toString("base64"),
               OPENCODE_SANDBOX_BUN_OPTIONS: Buffer.from(JSON.stringify(null)).toString("base64"),
+              OPENCODE_SANDBOX_ORIGINAL_BUN_BE_BUN: Buffer.from(
+                JSON.stringify(process.env.BUN_BE_BUN ?? null),
+              ).toString("base64"),
               ...(Object.keys(serverEnvironment).length > 0
                 ? { OPENCODE_SANDBOX_ENV: Buffer.from(JSON.stringify(serverEnvironment)).toString("base64") }
                 : {}),

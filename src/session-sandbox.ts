@@ -141,10 +141,14 @@ export class SessionSandboxManager {
     const childEnv: Record<string, string> = {}
     for (const [key, value] of Object.entries(env)) {
       if (value === undefined) continue
-      if (key.startsWith("OPENCODE_SANDBOX_")) continue
+      if (key.startsWith("OPENCODE_SANDBOX_") && key !== "OPENCODE_SANDBOX_ORIGINAL_BUN_BE_BUN") continue
       childEnv[key] = value
     }
     Object.assign(childEnv, {
+      // Compiled Bun hosts (OpenCode) need this to act as the Bun CLI.
+      BUN_BE_BUN: "1",
+      OPENCODE_SANDBOX_ORIGINAL_BUN_BE_BUN:
+        env.OPENCODE_SANDBOX_ORIGINAL_BUN_BE_BUN ?? Buffer.from(JSON.stringify(env.BUN_BE_BUN ?? null)).toString("base64"),
       OPENCODE_SANDBOX_POLICY: Buffer.from(JSON.stringify(policy)).toString("base64"),
       OPENCODE_SANDBOX_CWD: cwd,
       OPENCODE_SANDBOX_MODE: "session-host",

@@ -49,7 +49,7 @@ Plugin options can carry the sandbox config directly (`options.sandbox`), so the
 
 ### Requirements
 
-- Bun 1.5+ for the plugin, sandbox launcher (`#!/usr/bin/env bun`), tests and TypeScript tooling. The source is TypeScript and runs directly under Bun.
+- Bun 1.5+ runtime. When loaded inside OpenCode, the plugin uses OpenCode's bundled Bun runtime (`BUN_BE_BUN=1`); a separate `bun` executable is only needed for tests/tooling or when the host is not a compiled Bun application. The source is TypeScript and runs directly under Bun.
 - Linux: `bwrap` 0.5.0 or newer. For network access: `slirp4netns`, `unshare`/`nsenter` (util-linux 2.35+), `ip`, `iptables`/`ip6tables` (nftables backend recommended), `/dev/net/tun`, and unprivileged user/network namespaces.
 - macOS: `/usr/bin/sandbox-exec` (Seatbelt).
 - Windows: a Windows 11 build supported by MXC's ProcessContainer/BaseContainer backend.
@@ -66,7 +66,7 @@ Device/global (trusted) configuration:
 3. environment overrides:
    - `OPENCODE_SANDBOX_ENABLED=1|0|true|false` (also `OPENCODE_SANDBOX`)
    - `OPENCODE_SANDBOX_DISABLE=1`, `OPENCODE_SANDBOX_DEBUG=1`
-   - `OPENCODE_SANDBOX_BUN` to choose the Bun executable used for MCP wrapping
+   - `OPENCODE_SANDBOX_BUN` to choose the Bun executable used for shell, session-host and MCP wrapping
 
 Project-level (untrusted) configuration:
 1. `<project>/.opencode/sandbox.json`

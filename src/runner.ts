@@ -1,4 +1,5 @@
-#!/usr/bin/env -S bun --no-env-file --config=/dev/null
+#!/bin/sh
+":" //; exec /usr/bin/env BUN_BE_BUN=1 "${OPENCODE_SANDBOX_BUN:-bun}" --no-env-file --config="${OPENCODE_SANDBOX_BUN_CONFIG:-/dev/null}" "$0" "$@"
 /**
  * Sandbox launcher used by the OpenCode plugin.
  *
@@ -85,6 +86,7 @@ function readChildEnv(policy: EffectivePolicy, extraEnv?: Record<string, string>
   }
   restoreChildStringEnv(childEnv, "PATH", "OPENCODE_SANDBOX_ORIGINAL_PATH")
   restoreChildStringEnv(childEnv, "BUN_OPTIONS", "OPENCODE_SANDBOX_BUN_OPTIONS")
+  restoreChildStringEnv(childEnv, "BUN_BE_BUN", "OPENCODE_SANDBOX_ORIGINAL_BUN_BE_BUN")
   if (extraEnv) {
     for (const [key, value] of Object.entries(extraEnv)) {
       if (typeof value === "string") childEnv[key] = value
@@ -316,6 +318,15 @@ async function main() {
     policy,
     mode === "exec" ? decodeExtraEnv(process.env.OPENCODE_SANDBOX_ENV) : undefined,
   )
+  if (mode === "session-host") {
+    // The supervisor itself runs under Bun; a compiled Bun host needs this to
+    // act as the Bun CLI. The supervisor restores the original value before
+    // spawning sandboxed commands.
+    childEnv.BUN_BE_BUN = "1"
+    if (process.env.OPENCODE_SANDBOX_ORIGINAL_BUN_BE_BUN !== undefined) {
+      childEnv.OPENCODE_SANDBOX_ORIGINAL_BUN_BE_BUN = process.env.OPENCODE_SANDBOX_ORIGINAL_BUN_BE_BUN
+    }
+  }
   let ca: ExtraCaBundle | undefined
   let proxy: SandboxProxy | undefined
   const cleanup = () => {

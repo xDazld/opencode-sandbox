@@ -187,6 +187,61 @@ test("shell hook rewrites the executable and passes the resolved policy", async 
   assert.equal(event.command, "echo hi")
 })
 
+test("compiled Bun host (OpenCode) is preferred as the bundled runtime", async () => {
+  const dir = tempDir()
+  const originalExecPath = process.execPath
+  const bundledExecutable = path.join(TEST_HOME, "opencode-bundled-runtime")
+  process.execPath = bundledExecutable
+  cleanups.push(() => {
+    process.execPath = originalExecPath
+  })
+  const fake = makeFakeContext(dir, {
+    sandbox: { enabled: true, sandboxMcpServers: true, allowTempStorage: false, allowDevToolAccess: false },
+  })
+  fake.mcpServers.set("local", { type: "local", command: ["npx", "my-mcp"] })
+  await plugin.setup(fake.ctx)
+
+  const event = {
+    command: "echo hi",
+    cwd: dir,
+    timeout: 0,
+    shell: "/bin/bash",
+    // Even with no bun on PATH, the bundled host executable is used.
+    env: { ...process.env, PATH: "", OPENCODE_SANDBOX_BUN: undefined },
+  }
+  await fake.shellHooks["create.before"](event)
+  assert.match(event.shell, /src\/runner\.ts$/)
+  assert.equal(event.env.OPENCODE_SANDBOX_BUN, bundledExecutable)
+
+  for (const transform of fake.mcpTransforms) transform(fake.mcpEditor)
+  const wrapped = fake.mcpServers.get("local")
+  assert.equal(wrapped.command[0], bundledExecutable)
+  assert.equal(wrapped.environment.BUN_BE_BUN, "1")
+})
+
+test("compiled Bun host inside the sandbox workspace is not trusted as the runtime", async () => {
+  const dir = tempDir()
+  const originalExecPath = process.execPath
+  process.execPath = path.join(dir, "opencode")
+  cleanups.push(() => {
+    process.execPath = originalExecPath
+  })
+  const fake = makeFakeContext(dir, { sandbox: { enabled: true } })
+  await plugin.setup(fake.ctx)
+  const event = {
+    command: "echo hi",
+    cwd: dir,
+    timeout: 0,
+    shell: "/bin/bash",
+    env: { ...process.env, PATH: "", OPENCODE_SANDBOX_BUN: undefined },
+  }
+  await fake.shellHooks["create.before"](event)
+  assert.equal(
+    event.env.OPENCODE_SANDBOX_BUN,
+    path.join(path.parse(dir).root, "opencode-sandbox-missing-bun"),
+  )
+})
+
 test("shell hook does not wrap twice when another plugin copy already wrapped the event", async () => {
   const dir = tempDir()
   const fake = makeFakeContext(dir, { sandbox: { enabled: true } })
@@ -400,6 +455,7 @@ test("MCP transform wraps local stdio servers and skips remote/disabled ones", a
   assert.deepEqual(wrapped.command.slice(2), ["npx", "my-mcp"])
   assert.equal(wrapped.environment.OPENCODE_SANDBOX_MCP_WRAPPED, "1")
   assert.equal(wrapped.environment.OPENCODE_SANDBOX_MODE, "exec")
+  assert.equal(wrapped.environment.BUN_BE_BUN, "1")
   const policy = JSON.parse(Buffer.from(wrapped.environment.OPENCODE_SANDBOX_POLICY, "base64").toString("utf8"))
   assert.ok(policy.filesystem.readwritePaths.includes(dir))
   assert.deepEqual(fake.mcpServers.get("disabled").command, ["npx", "off"])
