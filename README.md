@@ -189,12 +189,14 @@ OpenCode's shell service runs the shell with `["-c", command]` (with shell-speci
 
 ### Network model
 
-- `allowOutbound` maps to MXC egress allow/deny.
-- When `allowedHosts` / `blockedHosts` / `proxy` are configured, the runner starts a loopback HTTP(S) proxy (`src/proxy.ts`) inside the runner process, passes its URL to MXC (`runtimeConfig.networkProxy`), and sets `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` (and lowercase variants) in the sandboxed environment. MXC then denies direct egress and only exposes the proxy endpoint.
+- `allowOutbound` maps to MXC egress allow/deny when no local filtering proxy is active.
+- The runner starts a loopback HTTP(S) proxy (`src/proxy.ts`) inside the runner process whenever `allowedHosts` / `blockedHosts` / `proxy` are configured **or `allowLocalNetwork` is enabled** (the default). It passes the proxy URL to MXC (`runtimeConfig.networkProxy`) and sets `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` (and lowercase variants) in the sandboxed environment. MXC then denies direct egress and host-loopback access, and the local proxy is the only exit.
+- This proxy is what implements `allowLocalNetwork`: MXC's Linux Bubblewrap backend rejects `network.ingress.hostLoopback: "allow"` (the sandbox loopback belongs to its own network namespace), and MXC requires `network.egress.default: "deny"` whenever `runtimeConfig.networkProxy` is used. The plugin therefore always sends `ingress: { default: "deny", hostLoopback: "deny" }` to MXC and evaluates loopback destinations in the local filtering proxy.
+- With the proxy active, only clients that honor the HTTP(S) proxy environment variables (and `NODE_USE_ENV_PROXY=1` for Node) can reach the network; direct raw TCP/UDP sockets and clients that ignore proxy variables are denied by MXC. This includes the default configuration because `allowLocalNetwork` defaults to `true`. Host-side connections into sandbox listeners are not provided.
+- When `allowLocalNetwork` is disabled and no host rules or upstream proxy are configured, the local filtering proxy is not started; MXC directly enforces `allowOutbound` for egress and keeps host-loopback access denied.
 - HTTPS traffic is tunnelled through the proxy with `CONNECT`; request headers inside the tunnel are not inspected or rewritten.
-- `allowLocalNetwork` controls loopback destinations.
 - Domain rules (`example.com`, `*.example.com`) are evaluated by that proxy. IP/CIDR rules are evaluated against DNS results. `blockedHosts` is checked before DNS and takes precedence.
-- If both outbound and local network are enabled and `allowedHosts` is non-empty, `localhost`, `127.0.0.1`, and `::1` are automatically allowed, matching Copilot.
+- The local filtering proxy enforces `allowLocalNetwork` for loopback destinations (`localhost`, `127.0.0.1`, `::1`) independently of `allowOutbound`. If both outbound and local network are enabled and `allowedHosts` is non-empty, those loopback names are automatically allowed, matching Copilot.
 - The upstream proxy is used only while `allowOutbound` is on, matching Copilot.
 - `extraCaCertificates` are validated (absolute, readable, CA certificates, no private key), combined with the system CA bundle into a temporary PEM, and exposed via `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, and `GIT_SSL_CAINFO`.
 

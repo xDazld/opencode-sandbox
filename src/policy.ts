@@ -825,7 +825,13 @@ export function resolveEffectivePolicy({
     extraCaCertificates.push(resolved)
   }
 
-  const needProxy = allowedHosts.length > 0 || blockedHosts.length > 0 || Boolean(proxy)
+  // MXC's direct L3/L4 policy cannot provide host-loopback access on Linux
+  // Bubblewrap (ingress.hostLoopback='allow' is rejected), and MXC requires
+  // egress to be denied whenever a networkProxy is supplied. The local
+  // filtering proxy is therefore the bridge for allowLocalNetwork, and is
+  // started whenever loopback access is enabled or host rules need enforcing.
+  const needProxy =
+    allowedHosts.length > 0 || blockedHosts.length > 0 || Boolean(proxy) || net.allowLocalNetwork
   const network: EffectiveNetworkPolicy = {
     allowOutbound: net.allowOutbound,
     allowLocalNetwork: net.allowLocalNetwork,

@@ -22,6 +22,7 @@ import type { SandboxPolicy } from "@microsoft/mxc-sdk"
 import { prepareExtraCaCertificates } from "./ca.ts"
 import type { ExtraCaBundle } from "./ca.ts"
 import { applyGitConfigEnv, prepareGitConfig } from "./git-config.ts"
+import { buildMxcNetworkPolicy } from "./mxc-network.ts"
 import { checkPathAccess } from "./path-policy.ts"
 import { startSandboxProxy } from "./proxy.ts"
 import type { SandboxProxy } from "./proxy.ts"
@@ -351,18 +352,11 @@ async function main() {
       }
       Object.assign(childEnv, proxyEnv)
       if (childEnv.NODE_USE_ENV_PROXY === undefined) childEnv.NODE_USE_ENV_PROXY = "1"
-      // All direct egress is denied by MXC; the local proxy is the only exit.
-      mxcNetwork = {
-        egress: { default: "deny" },
-        ingress: { default: "deny", hostLoopback: "deny" },
-      }
+      mxcNetwork = buildMxcNetworkPolicy(networkPolicy)
       runtimeConfig = { networkProxy: proxy.url }
       debugLog(`local proxy listening on ${proxy.url}`)
     } else {
-      mxcNetwork = {
-        egress: { default: networkPolicy.allowOutbound === false ? "deny" : "allow" },
-        ingress: { default: "deny", hostLoopback: "deny" },
-      }
+      mxcNetwork = buildMxcNetworkPolicy(networkPolicy)
     }
 
     const gitConfig = prepareGitConfig({

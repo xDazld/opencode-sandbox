@@ -251,6 +251,69 @@ testMxc("end-to-end: allowOutbound=false blocks network access", async () => {
   assert.match(result.stdout, /curl:[1-9]/)
 })
 
+testNetwork("end-to-end: allowLocalNetwork reaches host loopback through the local proxy independently of allowOutbound", async () => {
+  const ws = setupWorkspace()
+  let requests = 0
+  const server = http.createServer((req, res) => {
+    requests += 1
+    res.writeHead(200, { "content-type": "text/plain" })
+    res.end("LOCAL-TARGET")
+  })
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()))
+  cleanups.push(() => {
+    server.close()
+  })
+  const serverAddress = server.address()
+  const port = typeof serverAddress === "object" && serverAddress ? serverAddress.port : 0
+  const proxiedCommand = `curl -fsS -m 8 -w ' http:%{http_code}' http://127.0.0.1:${port}/ok; echo`
+  const directCommand = `curl --noproxy '*' -fsS -m 8 http://127.0.0.1:${port}/ok 2>&1; echo curl:$?`
+
+  const allowedDefault = await runSandboxed({
+    directory: ws.work,
+    sandbox: baseSandbox,
+    command: proxiedCommand,
+    extraEnv: { HOME: ws.home, TMPDIR: ws.tmp },
+  })
+  assert.equal(allowedDefault.code, 0, allowedDefault.stderr)
+  assert.match(allowedDefault.stdout, /LOCAL-TARGET/)
+  assert.match(allowedDefault.stdout, /http:200/)
+  assert.equal(requests, 1)
+
+  const allowedWithoutOutbound = await runSandboxed({
+    directory: ws.work,
+    sandbox: { ...baseSandbox, userPolicy: { network: { allowOutbound: false } } },
+    command: proxiedCommand,
+    extraEnv: { HOME: ws.home, TMPDIR: ws.tmp },
+  })
+  assert.equal(allowedWithoutOutbound.code, 0, allowedWithoutOutbound.stderr)
+  assert.match(allowedWithoutOutbound.stdout, /LOCAL-TARGET/)
+  assert.match(allowedWithoutOutbound.stdout, /http:200/)
+  assert.equal(requests, 2)
+
+  // With the proxy active, bypassing it must not reach the server directly.
+  const bypass = await runSandboxed({
+    directory: ws.work,
+    sandbox: baseSandbox,
+    command: directCommand,
+    extraEnv: { HOME: ws.home, TMPDIR: ws.tmp },
+  })
+  assert.equal(bypass.code, 0, bypass.stderr)
+  assert.doesNotMatch(bypass.stdout, /LOCAL-TARGET/)
+  assert.match(bypass.stdout, /curl:[1-9]/)
+  assert.equal(requests, 2)
+
+  const blocked = await runSandboxed({
+    directory: ws.work,
+    sandbox: { ...baseSandbox, userPolicy: { network: { allowLocalNetwork: false } } },
+    command: directCommand,
+    extraEnv: { HOME: ws.home, TMPDIR: ws.tmp },
+  })
+  assert.equal(blocked.code, 0, blocked.stderr)
+  assert.doesNotMatch(blocked.stdout, /LOCAL-TARGET/)
+  assert.match(blocked.stdout, /curl:[1-9]/)
+  assert.equal(requests, 2)
+})
+
 testNetwork("end-to-end: local filtering proxy enforces host allow/block rules", async () => {
   const ws = setupWorkspace()
   const server = http.createServer((req, res) => {

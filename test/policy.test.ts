@@ -131,10 +131,10 @@ testLinux("resolveEffectivePolicy mirrors Copilot's default filesystem grants", 
   assert.ok(policy.filesystem.deniedPaths.includes(path.join(ws.root, "missing-denied")))
   assert.ok(!policy.filesystem.deniedPaths.includes(path.join(ws.root, "macos-only")))
 
-  // Network defaults.
+  // Network defaults: host-loopback access is bridged by the local filtering proxy.
   assert.equal(policy.network.allowOutbound, true)
   assert.equal(policy.network.allowLocalNetwork, true)
-  assert.equal(policy.network.useLocalProxy, false)
+  assert.equal(policy.network.useLocalProxy, true)
 
   const report = formatPolicyReport(policy)
   assert.match(report, /Filesystem:/)
@@ -307,6 +307,23 @@ testLinux("user policy network proxy and host rules are resolved", () => {
   assert.equal(policy.network.proxy.password, "s3cret")
   assert.equal(policy.network.useLocalProxy, true)
   assert.deepEqual(policy.network.extraCaCertificates, ["/etc/ssl/cert.pem"])
+})
+
+testLinux("allowLocalNetwork selects the local filtering proxy and disabling it restores direct MXC egress", () => {
+  const ws = setupWorkspace()
+  const env = { ...process.env, HOME: ws.home, XDG_CONFIG_HOME: path.join(ws.home, ".config") }
+
+  writeDeviceSandbox(ws, { enabled: true })
+  let { sandbox } = loadSandboxConfig({ directory: ws.cwd, env })
+  let policy = resolveEffectivePolicy({ sandbox, cwd: ws.cwd, env, platform: "linux", prepare: false })
+  assert.equal(policy.network.allowLocalNetwork, true)
+  assert.equal(policy.network.useLocalProxy, true)
+
+  writeDeviceSandbox(ws, { enabled: true, userPolicy: { network: { allowLocalNetwork: false } } })
+  ;({ sandbox } = loadSandboxConfig({ directory: ws.cwd, env }))
+  policy = resolveEffectivePolicy({ sandbox, cwd: ws.cwd, env, platform: "linux", prepare: false })
+  assert.equal(policy.network.allowLocalNetwork, false)
+  assert.equal(policy.network.useLocalProxy, false)
 })
 
 test("validateHostRule accepts hostnames, wildcards, IPs and CIDRs and rejects malformed rules", () => {
