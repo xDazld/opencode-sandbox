@@ -33,6 +33,15 @@ process.on("exit", () => {
   }
 })
 
+function testProcessEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env }
+  // Ignore GIT_CONFIG_* values injected by a sandboxed test runner.
+  for (const key of Object.keys(env)) {
+    if (key.startsWith("GIT_CONFIG_")) delete env[key]
+  }
+  return env
+}
+
 const support = (() => {
   try {
     return getPlatformSupport()
@@ -41,7 +50,11 @@ const support = (() => {
   }
 })()
 const skip = support.isSupported ? false : `MXC not supported on this host: ${support.reason}`
-const skipNetworkHosts = process.platform !== "linux" ? "proxy/host-rule tests currently target Linux" : skip
+const tunAvailable = process.platform !== "linux" || fs.existsSync("/dev/net/tun")
+const skipNetworkHosts =
+  process.platform !== "linux"
+    ? "proxy/host-rule tests currently target Linux"
+    : skip || (tunAvailable ? false : "MXC networking requires /dev/net/tun, which is not available in this environment")
 const testMxc = skip ? test.skip : test
 const testNetwork = skipNetworkHosts ? test.skip : test
 
@@ -144,7 +157,7 @@ async function runSandboxed({
     cwd: directory,
     timeout,
     shell: "/bin/bash",
-    env: { ...process.env, ...extraEnv },
+    env: { ...testProcessEnv(), ...extraEnv },
   }
   await fake.shellHooks["create.before"](event)
   const started = Date.now()
@@ -177,13 +190,19 @@ const baseSandbox = {
   allowTempStorage: false,
   auth: { git: false, gh: false },
   credentials: { envVars: {} },
+  // Filesystem/process tests do not need networking; keep them runnable in
+  // nested sandboxes where MXC's slirp4netns cannot open /dev/net/tun.
+  userPolicy: { network: { allowOutbound: false, allowLocalNetwork: false } },
 }
 
 testMxc("end-to-end: shell hook + MXC runner enforces filesystem policy", async () => {
   const ws = setupWorkspace()
   const sandbox = {
     ...baseSandbox,
-    userPolicy: { filesystem: { deniedPaths: ["**/.env"] } },
+    userPolicy: {
+      filesystem: { deniedPaths: ["**/.env"] },
+      network: { allowOutbound: false, allowLocalNetwork: false },
+    },
   }
   const command = [
     "cat ok.txt",
@@ -221,7 +240,10 @@ testMxc("end-to-end: missing denied path is created and blocked", async () => {
   const locked = path.join(ws.work, "locked.txt")
   const sandbox = {
     ...baseSandbox,
-    userPolicy: { filesystem: { deniedPaths: [locked] } },
+    userPolicy: {
+      filesystem: { deniedPaths: [locked] },
+      network: { allowOutbound: false, allowLocalNetwork: false },
+    },
   }
   const result = await runSandboxed({
     directory: ws.work,
@@ -267,10 +289,14 @@ testNetwork("end-to-end: allowLocalNetwork reaches host loopback through the loc
   const port = typeof serverAddress === "object" && serverAddress ? serverAddress.port : 0
   const proxiedCommand = `curl -fsS -m 8 -w ' http:%{http_code}' http://127.0.0.1:${port}/ok; echo`
   const directCommand = `curl --noproxy '*' -fsS -m 8 http://127.0.0.1:${port}/ok 2>&1; echo curl:$?`
+  const defaultNetworkSandbox = {
+    ...baseSandbox,
+    userPolicy: { network: { allowOutbound: true, allowLocalNetwork: true } },
+  }
 
   const allowedDefault = await runSandboxed({
     directory: ws.work,
-    sandbox: baseSandbox,
+    sandbox: defaultNetworkSandbox,
     command: proxiedCommand,
     extraEnv: { HOME: ws.home, TMPDIR: ws.tmp },
   })
@@ -281,7 +307,7 @@ testNetwork("end-to-end: allowLocalNetwork reaches host loopback through the loc
 
   const allowedWithoutOutbound = await runSandboxed({
     directory: ws.work,
-    sandbox: { ...baseSandbox, userPolicy: { network: { allowOutbound: false } } },
+    sandbox: { ...baseSandbox, userPolicy: { network: { allowOutbound: false, allowLocalNetwork: true } } },
     command: proxiedCommand,
     extraEnv: { HOME: ws.home, TMPDIR: ws.tmp },
   })
@@ -293,7 +319,7 @@ testNetwork("end-to-end: allowLocalNetwork reaches host loopback through the loc
   // With the proxy active, bypassing it must not reach the server directly.
   const bypass = await runSandboxed({
     directory: ws.work,
-    sandbox: baseSandbox,
+    sandbox: defaultNetworkSandbox,
     command: directCommand,
     extraEnv: { HOME: ws.home, TMPDIR: ws.tmp },
   })
@@ -304,7 +330,7 @@ testNetwork("end-to-end: allowLocalNetwork reaches host loopback through the loc
 
   const blocked = await runSandboxed({
     directory: ws.work,
-    sandbox: { ...baseSandbox, userPolicy: { network: { allowLocalNetwork: false } } },
+    sandbox: { ...baseSandbox, userPolicy: { network: { allowOutbound: true, allowLocalNetwork: false } } },
     command: directCommand,
     extraEnv: { HOME: ws.home, TMPDIR: ws.tmp },
   })
@@ -516,7 +542,7 @@ testMxc("end-to-end: shell tool calls in the same session share one sandbox", as
       input: { command },
     })
     const eventEnv: Record<string, string | undefined> = {
-      ...process.env,
+      ...testProcessEnv(),
       HOME: ws.home,
       TMPDIR: ws.tmp,
     }
@@ -630,7 +656,7 @@ testMxc("end-to-end: exec mode (MCP) streams stdin/stdout inside the sandbox", a
   const child = spawn(RUNNER_PATH, [process.execPath, "-e", code], {
     cwd: ws.work,
     env: {
-      ...process.env,
+      ...testProcessEnv(),
       HOME: ws.home,
       TMPDIR: ws.tmp,
       OUTSIDE_SECRET: path.join(ws.outside, "secret.txt"),
@@ -654,7 +680,7 @@ testMxc("end-to-end: exec mode (MCP) streams stdin/stdout inside the sandbox", a
 
 testMxc("end-to-end: auth.git restores host identity and isolates global Git config", async () => {
   const ws = setupWorkspace()
-  execFileSync("git", ["init", "-q"], { cwd: ws.work })
+  execFileSync("git", ["init", "-q"], { cwd: ws.work, env: testProcessEnv() })
   fs.writeFileSync(
     path.join(ws.home, ".gitconfig"),
     "[user]\n\tname = Host User\n\temail = host@example.com\n[pull]\n\trebase = true\n",
@@ -692,7 +718,7 @@ testMxc("end-to-end: auth.git restores host identity and isolates global Git con
 
 testMxc("end-to-end: auth.git off does not restore host identity", async () => {
   const ws = setupWorkspace()
-  execFileSync("git", ["init", "-q"], { cwd: ws.work })
+  execFileSync("git", ["init", "-q"], { cwd: ws.work, env: testProcessEnv() })
   fs.writeFileSync(path.join(ws.home, ".gitconfig"), "[user]\n\tname = Host User\n\temail = host@example.com\n")
   const sandbox = {
     ...baseSandbox,

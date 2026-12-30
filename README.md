@@ -460,7 +460,7 @@ bun run typecheck
 
 The test suite includes:
 - Unit tests for config merging/validation, path expansion, policy assembly, OpenCode runtime-path discovery, trusted reference filtering, path enforcement, host-rule evaluation, the local filtering proxy (including host rules, upstream CONNECT chaining, upstream credentials, and CA bundle validation), Git config isolation/identity restoration, and model-facing sandbox reminders.
-- Real end-to-end tests that invoke the OpenCode plugin hook and then run commands through the MXC launcher on the host (when MXC is supported), covering filesystem denial, missing denied paths, OpenCode runtime path read/write/secrets exclusion, OpenCode configuration read-only protection, device-level reference read-only access with project-only exclusion, session-shared sandbox behavior across multiple shell calls, network denial, host allow/block rules through the proxy, restored Git identity, exec/MCP mode, and timeout reporting.
+- Real end-to-end tests that invoke the OpenCode plugin hook and then run commands through the MXC launcher on the host (when MXC is supported), covering filesystem denial, missing denied paths, OpenCode runtime path read/write/secrets exclusion, OpenCode configuration read-only protection, device-level reference read-only access with project-only exclusion, session-shared sandbox behavior across multiple shell calls, network denial, host allow/block rules through the proxy, restored Git identity, exec/MCP mode, and timeout reporting. Non-network MXC tests explicitly disable networking so they can run inside a nested sandbox; network/proxy MXC tests are skipped when `/dev/net/tun` is unavailable.
 
 Manual CLI sanity checks:
 
